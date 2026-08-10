@@ -39,16 +39,25 @@ func arkitToROSPose(_ m: simd_float4x4) -> Pose {
                 qx: q.vector.x, qy: q.vector.y, qz: q.vector.z, qw: q.vector.w)
 }
 
-final class WebSocketMotionServer: @unchecked Sendable {
+/// Dials out to the Python-side server (IPhoneLeaderServer) and streams pose
+/// frames to it. Retries the connection on a fixed interval until it
+/// succeeds, and again after any disconnect, so it's safe to `start()`
+/// before the server is up.
+final class WebSocketMotionClient: @unchecked Sendable {
     private let onConnectionChange: (@Sendable (Bool) -> Void)?
     var onStreamingCommand: (@Sendable (Bool) -> Void)?
     var onFPSUpdate: (@Sendable (Double) -> Void)?
 
-    private let queue = DispatchQueue(label: "WebSocketMotionServer.queue")
+    private let queue = DispatchQueue(label: "WebSocketMotionClient.queue")
 
-    private var listener: NWListener?
     private var connection: NWConnection?
+    private var currentHost: String
     private var currentPort: Int
+    private var isRunning = false
+
+    private var reconnectTimer: DispatchSourceTimer?
+    private let reconnectInterval: TimeInterval = 2.0
+
     private var sendFrameCount = 0
     private var lastSendFPSTime: TimeInterval = CACurrentMediaTime()
 
@@ -56,7 +65,8 @@ final class WebSocketMotionServer: @unchecked Sendable {
     private var heartbeatWatchdogTimer: DispatchSourceTimer?
     private let heartbeatTimeout: TimeInterval = 2.0
 
-    init(port: Int, onConnectionChange: (@Sendable (Bool) -> Void)? = nil) {
+    init(host: String, port: Int, onConnectionChange: (@Sendable (Bool) -> Void)? = nil) {
+        self.currentHost = host
         self.currentPort = port
         self.onConnectionChange = onConnectionChange
     }
@@ -75,9 +85,10 @@ final class WebSocketMotionServer: @unchecked Sendable {
         }
     }
 
-    nonisolated func restart(port: Int) {
+    nonisolated func restart(host: String, port: Int) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.currentHost = host
             self.currentPort = port
             self._stop {
                 self._start()
@@ -102,6 +113,15 @@ final class WebSocketMotionServer: @unchecked Sendable {
     // MARK: - Internal (must be called on `queue`)
 
     private func _start() {
+        isRunning = true
+        _connect()
+    }
+
+    private func _connect() {
+        guard isRunning else { return }
+        guard !currentHost.isEmpty else { return }
+        _cancelReconnectTimer()
+
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
 
@@ -112,80 +132,75 @@ final class WebSocketMotionServer: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
 
-        do {
-            listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: UInt16(currentPort))!)
-        } catch {
-            return
-        }
+        guard let port = NWEndpoint.Port(rawValue: UInt16(currentPort)) else { return }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(currentHost), port: port)
+        let conn = NWConnection(to: endpoint, using: params)
+        connection = conn
 
-        listener?.newConnectionHandler = { [weak self] newConn in
+        conn.stateUpdateHandler = { [weak self] state in
             self?.queue.async {
-                self?._handleNewConnection(newConn)
-            }
-        }
-
-        listener?.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                self?.queue.async { self?._stop() }
-            }
-        }
-
-        listener?.start(queue: queue)
-    }
-
-    private func _stop(then completion: (() -> Void)? = nil) {
-        _stopHeartbeatWatchdog()
-        connection?.cancel()
-        connection = nil
-        onConnectionChange?(false)
-
-        guard let listener = listener else {
-            completion?()
-            return
-        }
-        if let completion {
-            listener.stateUpdateHandler = { [weak self] state in
-                self?.queue.async {
-                    if case .cancelled = state {
-                        completion()
-                    }
-                }
-            }
-        }
-        listener.cancel()
-        self.listener = nil
-    }
-
-    private func _handleNewConnection(_ newConn: NWConnection) {
-        if connection != nil {
-            sendDiagnostics("rejected a second client connection from \(newConn.endpoint)", level: .warn)
-            newConn.cancel()
-            return
-        }
-
-        connection = newConn
-
-        newConn.stateUpdateHandler = { [weak self] state in
-            self?.queue.async {
-                guard let self else { return }
+                guard let self, self.connection === conn else { return }
                 switch state {
                 case .ready:
                     self.onConnectionChange?(true)
-                    self._startHeartbeatWatchdog(newConn)
-                    self._receiveLoop(newConn)
+                    self._startHeartbeatWatchdog(conn)
+                    self._receiveLoop(conn)
                 case .failed, .cancelled:
-                    if self.connection === newConn {
-                        self._stopHeartbeatWatchdog()
-                        self.connection = nil
-                        self.onConnectionChange?(false)
-                    }
+                    self._handleDisconnect(conn)
                 default:
                     break
                 }
             }
         }
 
-        newConn.start(queue: queue)
+        conn.start(queue: queue)
+    }
+
+    private func _handleDisconnect(_ conn: NWConnection) {
+        guard connection === conn else { return }
+        _stopHeartbeatWatchdog()
+        connection = nil
+        onConnectionChange?(false)
+        _scheduleReconnect()
+    }
+
+    private func _scheduleReconnect() {
+        guard isRunning else { return }
+        _cancelReconnectTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + reconnectInterval)
+        timer.setEventHandler { [weak self] in
+            self?._connect()
+        }
+        timer.resume()
+        reconnectTimer = timer
+    }
+
+    private func _cancelReconnectTimer() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+    }
+
+    private func _stop(then completion: (() -> Void)? = nil) {
+        isRunning = false
+        _cancelReconnectTimer()
+        _stopHeartbeatWatchdog()
+
+        guard let conn = connection else {
+            completion?()
+            return
+        }
+        connection = nil
+        onConnectionChange?(false)
+
+        if let completion {
+            conn.stateUpdateHandler = { state in
+                if case .cancelled = state {
+                    completion()
+                }
+            }
+        }
+        conn.cancel()
     }
 
     private func _receiveLoop(_ conn: NWConnection) {
@@ -242,6 +257,7 @@ final class WebSocketMotionServer: @unchecked Sendable {
                 conn.cancel()
                 self.connection = nil
                 self.onConnectionChange?(false)
+                self._scheduleReconnect()
             }
         }
         timer.resume()

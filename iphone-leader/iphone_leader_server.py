@@ -1,0 +1,213 @@
+"""WebSocket server for the iLeader iPhone app (transport option B: the phone
+dials out to us instead of us dialing into the phone).
+
+Wraps `websockets` + asyncio behind a plain synchronous API, since the rest
+of this project (trossen_arm driver calls, control loops) is synchronous.
+
+    from iphone_leader_server import IPhoneLeaderServer
+
+    with IPhoneLeaderServer() as leader:
+        leader.wait_for_connection()
+        while True:
+            state = leader.get_state()
+            if state and state.sync:
+                ...  # drive the arm from state.position / state.orientation
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import logging
+import threading
+import time
+
+import msgpack
+import websockets
+
+logger = logging.getLogger(__name__)
+
+MOTION_PROTOCOL_VERSION = 3
+HEARTBEAT_INTERVAL = 1.0  # seconds; also what the phone's watchdog expects
+
+
+@dataclasses.dataclass(frozen=True)
+class LeaderState:
+    """One decoded pose + button frame from the iPhone leader."""
+
+    position: tuple[float, float, float]  # (x, y, z) meters
+    orientation: tuple[float, float, float, float]  # (qx, qy, qz, qw)
+    sync: bool
+    tool: float
+    recording: bool
+    discard: bool
+    reset_env: bool
+    src_timestamp: float  # ARKit capture time, phone-side monotonic clock
+    recv_timestamp: float  # time.monotonic() when this frame was received
+
+
+class IPhoneLeaderServer:
+    """Accepts a single connection from the iLeader app and exposes its most
+    recent pose/button state. Runs its own asyncio event loop on a background
+    thread so it can be dropped into synchronous code."""
+
+    def __init__(self, host: str = "0.0.0.0", port: int = 50051):
+        self._host = host
+        self._port = port
+
+        self._state: LeaderState | None = None
+        self._state_lock = threading.Lock()
+        self._connected = threading.Event()
+        self._streaming_enabled = True
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+
+    # --- public sync API -----------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("already started")
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=5.0):
+            raise RuntimeError("server failed to start within 5s")
+
+    def stop(self) -> None:
+        if self._loop is None or self._thread is None:
+            return
+        self._loop.call_soon_threadsafe(self._stop_event.set)
+        self._thread.join(timeout=5.0)
+        self._thread = None
+        self._loop = None
+
+    def get_state(self) -> LeaderState | None:
+        """Most recently received pose/button frame, or None if the phone
+        hasn't sent one yet (e.g. not connected, or Sync not engaged)."""
+        with self._state_lock:
+            return self._state
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected.is_set()
+
+    def wait_for_connection(self, timeout: float | None = None) -> bool:
+        return self._connected.wait(timeout=timeout)
+
+    def set_streaming(self, enabled: bool) -> None:
+        """Tell the phone whether it should keep sending frames. Sent every
+        HEARTBEAT_INTERVAL seconds; the phone's watchdog treats a gap longer
+        than 2s as a dead connection."""
+        self._streaming_enabled = enabled
+
+    def __enter__(self) -> IPhoneLeaderServer:
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    # --- internals -------------------------------------------------------
+
+    def _run_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        self._stop_event = asyncio.Event()
+        try:
+            self._loop.run_until_complete(self._serve())
+        finally:
+            self._loop.close()
+
+    async def _serve(self) -> None:
+        assert self._stop_event is not None
+        async with websockets.serve(self._handle_client, self._host, self._port):
+            logger.info("IPhoneLeaderServer listening on %s:%d", self._host, self._port)
+            self._ready.set()
+            await self._stop_event.wait()
+
+    async def _handle_client(self, ws: websockets.ServerConnection) -> None:
+        logger.info("iLeader connected from %s", ws.remote_address)
+        self._connected.set()
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(ws))
+        try:
+            async for message in ws:
+                self._handle_message(message)
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            heartbeat_task.cancel()
+            self._connected.clear()
+            with self._state_lock:
+                self._state = None
+            logger.info("iLeader disconnected")
+
+    async def _heartbeat_loop(self, ws: websockets.ServerConnection) -> None:
+        try:
+            while True:
+                await ws.send(msgpack.packb(1 if self._streaming_enabled else 0))
+                await asyncio.sleep(HEARTBEAT_INTERVAL)
+        except websockets.ConnectionClosed:
+            pass
+
+    def _handle_message(self, message: bytes | str) -> None:
+        vals = msgpack.unpackb(message)
+
+        # Diagnostics frames are a msgpack string; motion frames are always a
+        # 14-element array (see MOTION_PROTOCOL_VERSION in Networking.swift).
+        if isinstance(vals, (str, bytes)):
+            text = vals.decode() if isinstance(vals, bytes) else vals
+            logger.info("[iLeader] %s", text)
+            return
+
+        if len(vals) != 14:
+            logger.warning("Unexpected message length: %d", len(vals))
+            return
+
+        (
+            version, tx, ty, tz, qx, qy, qz, qw,
+            sync, tool, recording, discard, reset_env, src_ts,
+        ) = vals
+
+        if int(version) != MOTION_PROTOCOL_VERSION:
+            logger.warning(
+                "Unexpected protocol version: %s (expected %d)", version, MOTION_PROTOCOL_VERSION
+            )
+            return
+
+        state = LeaderState(
+            position=(tx, ty, tz),
+            orientation=(qx, qy, qz, qw),
+            sync=bool(sync),
+            tool=tool,
+            recording=bool(recording),
+            discard=bool(discard),
+            reset_env=bool(reset_env),
+            src_timestamp=src_ts,
+            recv_timestamp=time.monotonic(),
+        )
+        with self._state_lock:
+            self._state = state
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    with IPhoneLeaderServer() as leader:
+        print(f"Waiting for iLeader to connect on port {leader._port} ...")
+        leader.wait_for_connection()
+        print("Connected. Printing state at ~10Hz (Ctrl-C to stop).")
+        try:
+            while True:
+                state = leader.get_state()
+                if state is not None:
+                    print(
+                        f"pos={state.position} quat={state.orientation} "
+                        f"sync={state.sync} tool={state.tool:.2f} "
+                        f"rec={state.recording} discard={state.discard} reset={state.reset_env}"
+                    )
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass

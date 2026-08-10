@@ -6,6 +6,9 @@ import Combine
 private var wsPort: Int {
     Int(UserDefaults.standard.string(forKey: "ws_port") ?? "") ?? 50051
 }
+private var wsHost: String {
+    UserDefaults.standard.string(forKey: "ws_host") ?? ""
+}
 private let calibHoldDuration: TimeInterval = 0.5
 
 func trackingStatusLabel(_ state: ARCamera.TrackingState) -> (text: String, isNormal: Bool) {
@@ -54,8 +57,12 @@ struct ControlPage: View {
                     Label(String(format: "Connected · Streaming @ %.1f Hz · AR @ %.1f FPS", manager.sendFps, manager.arFps), systemImage: "network")
                         .font(.caption.monospacedDigit())
                         .foregroundColor(.green)
+                } else if wsHost.isEmpty {
+                    Label("Set server host in Settings", systemImage: "network")
+                        .font(.caption)
+                        .foregroundColor(.orange)
                 } else if hasNetwork() {
-                    Label("Waiting for connection on port \(String(wsPort))", systemImage: "network")
+                    Label("Connecting to \(wsHost):\(String(wsPort))...", systemImage: "network")
                         .font(.caption)
                         .foregroundColor(.orange)
                 } else {
@@ -91,9 +98,9 @@ struct ControlPage: View {
                 }
 
                 NavigationLink {
-                    SettingsPage(manager: manager) { port in
+                    SettingsPage(manager: manager) { host, port in
                         let portInt = Int(port) ?? 50051
-                        manager.restartServer(port: portInt)
+                        manager.restartClient(host: host, port: portInt)
                     }
                 } label: {
                     Text("Settings")
@@ -196,9 +203,9 @@ struct ControlPage: View {
                 resetEnvTimer = nil
                 resetEnvProgress = 0
                 manager.sendZeroState()
-                manager.stopServer()
+                manager.stopClient()
             } else if scenePhase == .active {
-                manager.restartServer(port: wsPort)
+                manager.restartClient(host: wsHost, port: wsPort)
             }
         }
     }
@@ -545,7 +552,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     var serverStreamingEnabled = false
 
     private let session = ARSession()
-    private var wsServer: WebSocketMotionServer!
+    private var wsClient: WebSocketMotionClient!
     private var frameCount = 0
     private var lastFPSTime: TimeInterval = CACurrentMediaTime()
     private var trackingAlertSoundID: SystemSoundID = 0
@@ -564,20 +571,20 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
 
     override init() {
         super.init()
-        wsServer = WebSocketMotionServer(port: wsPort) { [weak self] connected in
+        wsClient = WebSocketMotionClient(host: wsHost, port: wsPort) { [weak self] connected in
             DispatchQueue.main.async {
                 self?.clientConnected = connected
             }
         }
-        wsServer.onStreamingCommand = { [weak self] enabled in
+        wsClient.onStreamingCommand = { [weak self] enabled in
             DispatchQueue.main.async {
                 self?.serverStreamingEnabled = enabled
             }
         }
-        wsServer.onFPSUpdate = { [weak self] fps in
+        wsClient.onFPSUpdate = { [weak self] fps in
             DispatchQueue.main.async { self?.sendFps = fps }
         }
-        wsServer.start()
+        wsClient.start()
         session.delegate = self
         if let url = Bundle.main.url(forResource: "short_double_low", withExtension: "m4a") {
             AudioServicesCreateSystemSoundID(url as CFURL, &trackingAlertSoundID)
@@ -590,13 +597,13 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    func stopServer() {
-        wsServer.sendDiagnostics("app left foreground — stopping stream", level: .warn)
-        wsServer.stop()
+    func stopClient() {
+        wsClient.sendDiagnostics("app left foreground — stopping stream", level: .warn)
+        wsClient.stop()
     }
 
-    func restartServer(port: Int) {
-        wsServer.restart(port: port)
+    func restartClient(host: String, port: Int) {
+        wsClient.restart(host: host, port: port)
     }
 
     func startARSession() {
@@ -618,7 +625,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         if case .normal = newState { isNormal = true } else { isNormal = false }
 
         DispatchQueue.main.async { self.trackingState = newState }
-        wsServer.sendDiagnostics(trackingStatusLabel(newState).text)
+        wsClient.sendDiagnostics(trackingStatusLabel(newState).text)
 
         if wasNormal && !isNormal {
             if trackingAlertSoundID != 0 {
@@ -632,15 +639,15 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
-        wsServer.sendDiagnostics("ARKit session interrupted", level: .warn)
+        wsClient.sendDiagnostics("ARKit session interrupted", level: .warn)
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
-        wsServer.sendDiagnostics("ARKit session interruption ended")
+        wsClient.sendDiagnostics("ARKit session interruption ended")
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        wsServer.sendDiagnostics("ARKit session failed: \(error.localizedDescription)", level: .error)
+        wsClient.sendDiagnostics("ARKit session failed: \(error.localizedDescription)", level: .error)
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -708,7 +715,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         let capturedRotationScaleY = rotationScaleY
         let capturedRotationScaleZ = rotationScaleZ
         let capturedStreamingEnabled = serverStreamingEnabled
-        let server = wsServer!
+        let client = wsClient!
 
         Task.detached {
             guard capturedStreamingEnabled else { return }
@@ -761,7 +768,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
                 poseToSendMatrix = nil
             }
 
-            server.send(pose: poseToSendMatrix.map(arkitToROSPose),
+            client.send(pose: poseToSendMatrix.map(arkitToROSPose),
                         buttonSync: capturedSync, toolValue: capturedToolValue,
                         buttonRecording: capturedRecording, buttonDiscard: capturedDiscard,
                         buttonResetEnv: capturedResetEnv, srcTimestamp: capturedFrameTimestamp)
@@ -769,11 +776,11 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sendZeroState() {
-        let server = wsServer!
+        let client = wsClient!
         Task.detached {
             // No ARFrame here; CACurrentMediaTime() is the same mach monotonic
             // clock as ARFrame.timestamp, so the source timestamp stays comparable.
-            server.send(pose: nil,
+            client.send(pose: nil,
                         buttonSync: false, toolValue: 0.2,
                         buttonRecording: false, buttonDiscard: false, buttonResetEnv: false,
                         srcTimestamp: CACurrentMediaTime())
@@ -781,7 +788,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func flushArPeriodSummary(windowS: Double) {
-        wsServer.sendDiagnostics(
+        wsClient.sendDiagnostics(
             Self.formatPeriodSummary(deltas: arPeriodDeltasMs, windowS: windowS,
                                      gapCount: arGapCount, maxGapMs: arMaxGapMs))
         arPeriodDeltasMs.removeAll(keepingCapacity: true)

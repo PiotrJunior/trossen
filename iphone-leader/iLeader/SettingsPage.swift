@@ -1,24 +1,34 @@
 import SwiftUI
 
 struct SettingsPage: View {
+    @AppStorage("ws_host") private var host = ""
     @AppStorage("ws_port") private var port = ""
     @AppStorage("syncLatchingEnabled") private var syncLatchingEnabled = false
     @Environment(\.dismiss) private var dismiss
 
     @ObservedObject var manager: ARStreamManager
 
+    @State private var draftHost = ""
     @State private var draftPort = ""
     @State private var interfaces: [InterfaceInfo] = []
     @State private var refreshTimer: Timer?
 
     var isInitialSetup: Bool = false
-    var onSave: ((_ port: String) -> Void)?
+    var onSave: ((_ host: String, _ port: String) -> Void)?
 
     var body: some View {
         Form {
-            Section("Server configuration") {
+            Section {
+                TextField("Server host (e.g. 192.168.1.10)", text: $draftHost)
+                    .keyboardType(.default)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
                 TextField("Port (e.g. 50051)", text: $draftPort)
                     .keyboardType(.numberPad)
+            } header: {
+                Text("Server configuration")
+            } footer: {
+                Text("The IP address of the computer running IPhoneLeaderServer.")
             }
 
             Section {
@@ -71,6 +81,7 @@ struct SettingsPage: View {
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            draftHost = host
             draftPort = port
             interfaces = getAllInterfaces()
             refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
@@ -84,9 +95,11 @@ struct SettingsPage: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
-                    if isValidPort(draftPort) {
+                    let trimmedHost = draftHost.trimmingCharacters(in: .whitespaces)
+                    if !trimmedHost.isEmpty && isValidPort(draftPort) {
+                        host = trimmedHost
                         port = draftPort
-                        onSave?(draftPort)
+                        onSave?(trimmedHost, draftPort)
                         dismiss()
                     }
                 }

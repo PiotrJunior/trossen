@@ -6,6 +6,7 @@ struct iLeaderApp: App {
 
     init() {
         UserDefaults.standard.register(defaults: [
+            "ws_host": "",
             "ws_port": "50051",
             "syncLatchingEnabled": false,
             "translationUnified": true,
