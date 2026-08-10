@@ -265,6 +265,7 @@
 				DEVELOPMENT_TEAM = 28SKJ3386C;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Used for AR pose tracking.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Used to stream pose data to the robot controller on the local network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -299,6 +300,7 @@
 				DEVELOPMENT_TEAM = 28SKJ3386C;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Used for AR pose tracking.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Used to stream pose data to the robot controller on the local network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

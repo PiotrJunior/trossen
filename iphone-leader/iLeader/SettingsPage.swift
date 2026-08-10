@@ -1,12 +1,17 @@
 import SwiftUI
+import Network
+import Combine
 
 struct SettingsPage: View {
     @AppStorage("ws_host") private var host = ""
     @AppStorage("ws_port") private var port = ""
+    @AppStorage("ws_target_kind") private var targetKind = "manual"
+    @AppStorage("ws_bonjour_name") private var bonjourName = ""
     @AppStorage("syncLatchingEnabled") private var syncLatchingEnabled = false
     @Environment(\.dismiss) private var dismiss
 
     @ObservedObject var manager: ARStreamManager
+    @StateObject private var bonjourBrowser = BonjourBrowser()
 
     @State private var draftHost = ""
     @State private var draftPort = ""
@@ -14,10 +19,40 @@ struct SettingsPage: View {
     @State private var refreshTimer: Timer?
 
     var isInitialSetup: Bool = false
-    var onSave: ((_ host: String, _ port: String) -> Void)?
+    var onSave: ((_ target: ServerTarget) -> Void)?
 
     var body: some View {
         Form {
+            Section {
+                if bonjourBrowser.results.isEmpty {
+                    Text("Searching for servers…")
+                        .foregroundColor(.secondary)
+                }
+                ForEach(bonjourBrowser.results, id: \.self) { result in
+                    let name = bonjourServiceName(result)
+                    Button {
+                        targetKind = "bonjour"
+                        bonjourName = name
+                        onSave?(.bonjour(name: name))
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text(name)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if targetKind == "bonjour" && bonjourName == name {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Discovered servers")
+            } footer: {
+                Text("Servers running IPhoneLeaderServer on the local network. Tap one to connect.")
+            }
+
             Section {
                 TextField("Server host (e.g. 192.168.1.10)", text: $draftHost)
                     .keyboardType(.default)
@@ -87,10 +122,12 @@ struct SettingsPage: View {
             refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
                 DispatchQueue.main.async { interfaces = getAllInterfaces() }
             }
+            bonjourBrowser.start()
         }
         .onDisappear {
             refreshTimer?.invalidate()
             refreshTimer = nil
+            bonjourBrowser.stop()
         }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -99,7 +136,8 @@ struct SettingsPage: View {
                     if !trimmedHost.isEmpty && isValidPort(draftPort) {
                         host = trimmedHost
                         port = draftPort
-                        onSave?(trimmedHost, draftPort)
+                        targetKind = "manual"
+                        onSave?(.manual(host: trimmedHost, port: Int(draftPort) ?? 50051))
                         dismiss()
                     }
                 }
@@ -135,5 +173,42 @@ struct SettingsPage: View {
     private func isValidPort(_ port: String) -> Bool {
         guard let portInt = Int(port) else { return false }
         return portInt >= 1 && portInt <= 65535
+    }
+}
+
+/// Extracts the Bonjour instance name from a browse result, e.g. "Piotr's
+/// MacBook" from `._ileader._tcp.local.`. Falls back to a placeholder for
+/// endpoint kinds NWBrowser shouldn't actually produce here (it's always
+/// configured to browse Bonjour, so `.endpoint` is always `.service`).
+private func bonjourServiceName(_ result: NWBrowser.Result) -> String {
+    if case let .service(name, _, _, _) = result.endpoint {
+        return name
+    }
+    return "Unknown server"
+}
+
+/// Live-updating list of IPhoneLeaderServer instances on the local network.
+/// Owns its own NWBrowser; start it when the picker UI appears, stop it when
+/// it disappears (browsing continuously otherwise has no reason to run).
+final class BonjourBrowser: ObservableObject {
+    @Published var results: [NWBrowser.Result] = []
+    private var browser: NWBrowser?
+
+    func start() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjour(type: iLeaderBonjourServiceType, domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            DispatchQueue.main.async {
+                self?.results = results.sorted { bonjourServiceName($0) < bonjourServiceName($1) }
+            }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    func stop() {
+        browser?.cancel()
+        browser = nil
+        results = []
     }
 }

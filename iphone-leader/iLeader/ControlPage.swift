@@ -9,7 +9,34 @@ private var wsPort: Int {
 private var wsHost: String {
     UserDefaults.standard.string(forKey: "ws_host") ?? ""
 }
+private var wsTargetKind: String {
+    UserDefaults.standard.string(forKey: "ws_target_kind") ?? "manual"
+}
+private var wsBonjourName: String {
+    UserDefaults.standard.string(forKey: "ws_bonjour_name") ?? ""
+}
+/// The currently configured way to find the server, or nil if nothing has
+/// been set up yet (neither a manual host nor a discovered Bonjour service).
+private var wsTarget: ServerTarget? {
+    switch wsTargetKind {
+    case "bonjour":
+        return wsBonjourName.isEmpty ? nil : .bonjour(name: wsBonjourName)
+    default:
+        return wsHost.isEmpty ? nil : .manual(host: wsHost, port: wsPort)
+    }
+}
 private let calibHoldDuration: TimeInterval = 0.5
+
+private func targetDescription(_ target: ServerTarget?) -> String {
+    switch target {
+    case .manual(let host, let port):
+        return "\(host):\(port)"
+    case .bonjour(let name):
+        return "\(name) (Bonjour)"
+    case nil:
+        return "no server"
+    }
+}
 
 func trackingStatusLabel(_ state: ARCamera.TrackingState) -> (text: String, isNormal: Bool) {
     switch state {
@@ -48,6 +75,7 @@ struct ControlPage: View {
     @State private var robotCalibTimer: Timer?
     @State private var resetEnvProgress: CGFloat = 0
     @State private var resetEnvTimer: Timer?
+    @State private var settingsPresented = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -57,12 +85,12 @@ struct ControlPage: View {
                     Label(String(format: "Connected · Streaming @ %.1f Hz · AR @ %.1f FPS", manager.sendFps, manager.arFps), systemImage: "network")
                         .font(.caption.monospacedDigit())
                         .foregroundColor(.green)
-                } else if wsHost.isEmpty {
-                    Label("Set server host in Settings", systemImage: "network")
+                } else if wsTarget == nil {
+                    Label("No server selected", systemImage: "network")
                         .font(.caption)
                         .foregroundColor(.orange)
                 } else if hasNetwork() {
-                    Label("Connecting to \(wsHost):\(String(wsPort))...", systemImage: "network")
+                    Label("Connecting to \(targetDescription(wsTarget))...", systemImage: "network")
                         .font(.caption)
                         .foregroundColor(.orange)
                 } else {
@@ -97,11 +125,8 @@ struct ControlPage: View {
                     manager.robotHomeCalib = manager.currentTransform * Rz90
                 }
 
-                NavigationLink {
-                    SettingsPage(manager: manager) { host, port in
-                        let portInt = Int(port) ?? 50051
-                        manager.restartClient(host: host, port: portInt)
-                    }
+                Button {
+                    settingsPresented = true
                 } label: {
                     Text("Settings")
                         .font(.caption2.bold())
@@ -153,9 +178,17 @@ struct ControlPage: View {
         }
         .padding(16)
         .navigationBarHidden(true)
+        .navigationDestination(isPresented: $settingsPresented) {
+            SettingsPage(manager: manager) { target in
+                manager.restartClient(target: target)
+            }
+        }
         .onAppear {
             manager.startARSession()
             manager.onDiscardSent = { recordingState = .idle }
+            if wsTarget == nil {
+                settingsPresented = true
+            }
         }
         .onDisappear {
             manager.pauseARSession()
@@ -205,7 +238,11 @@ struct ControlPage: View {
                 manager.sendZeroState()
                 manager.stopClient()
             } else if scenePhase == .active {
-                manager.restartClient(host: wsHost, port: wsPort)
+                if let target = wsTarget {
+                    manager.restartClient(target: target)
+                } else {
+                    settingsPresented = true
+                }
             }
         }
     }
@@ -571,7 +608,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
 
     override init() {
         super.init()
-        wsClient = WebSocketMotionClient(host: wsHost, port: wsPort) { [weak self] connected in
+        wsClient = WebSocketMotionClient(target: wsTarget) { [weak self] connected in
             DispatchQueue.main.async {
                 self?.clientConnected = connected
             }
@@ -602,8 +639,8 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         wsClient.stop()
     }
 
-    func restartClient(host: String, port: Int) {
-        wsClient.restart(host: host, port: port)
+    func restartClient(target: ServerTarget) {
+        wsClient.restart(target: target)
     }
 
     func startARSession() {

@@ -24,6 +24,20 @@ struct Pose: Sendable {
     let qx, qy, qz, qw: Float
 }
 
+/// Bonjour service type both this app and IPhoneLeaderServer advertise/browse
+/// under. Shared constant so the two sides can't drift apart.
+let iLeaderBonjourServiceType = "_ileader._tcp"
+let iLeaderBonjourDomain = "local."
+
+/// How to locate the Python server: either a manually-entered host/port, or
+/// a Bonjour service discovered on the local network (identified by its
+/// advertised instance name; Network.framework resolves the actual host/port
+/// itself when connecting).
+enum ServerTarget: Equatable {
+    case manual(host: String, port: Int)
+    case bonjour(name: String)
+}
+
 func arkitToROSPose(_ m: simd_float4x4) -> Pose {
     let tx = -m.columns.3.z
     let ty = -m.columns.3.x
@@ -51,8 +65,7 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "WebSocketMotionClient.queue")
 
     private var connection: NWConnection?
-    private var currentHost: String
-    private var currentPort: Int
+    private var currentTarget: ServerTarget?
     private var isRunning = false
 
     private var reconnectTimer: DispatchSourceTimer?
@@ -65,9 +78,8 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private var heartbeatWatchdogTimer: DispatchSourceTimer?
     private let heartbeatTimeout: TimeInterval = 2.0
 
-    init(host: String, port: Int, onConnectionChange: (@Sendable (Bool) -> Void)? = nil) {
-        self.currentHost = host
-        self.currentPort = port
+    init(target: ServerTarget?, onConnectionChange: (@Sendable (Bool) -> Void)? = nil) {
+        self.currentTarget = target
         self.onConnectionChange = onConnectionChange
     }
 
@@ -85,11 +97,10 @@ final class WebSocketMotionClient: @unchecked Sendable {
         }
     }
 
-    nonisolated func restart(host: String, port: Int) {
+    nonisolated func restart(target: ServerTarget) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.currentHost = host
-            self.currentPort = port
+            self.currentTarget = target
             self._stop {
                 self._start()
             }
@@ -119,7 +130,7 @@ final class WebSocketMotionClient: @unchecked Sendable {
 
     private func _connect() {
         guard isRunning else { return }
-        guard !currentHost.isEmpty else { return }
+        guard let target = currentTarget else { return }
         _cancelReconnectTimer()
 
         let wsOptions = NWProtocolWebSocket.Options()
@@ -132,8 +143,19 @@ final class WebSocketMotionClient: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
 
-        guard let port = NWEndpoint.Port(rawValue: UInt16(currentPort)) else { return }
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(currentHost), port: port)
+        let endpoint: NWEndpoint
+        switch target {
+        case .manual(let host, let port):
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return }
+            endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        case .bonjour(let name):
+            // Network.framework resolves this to a concrete host/port itself
+            // (via SRV/A record lookup) as part of connecting.
+            endpoint = NWEndpoint.service(
+                name: name, type: iLeaderBonjourServiceType, domain: iLeaderBonjourDomain, interface: nil
+            )
+        }
+
         let conn = NWConnection(to: endpoint, using: params)
         connection = conn
 

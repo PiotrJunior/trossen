@@ -18,17 +18,60 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import ipaddress
 import logging
+import socket
 import threading
 import time
 
 import msgpack
 import websockets
+from zeroconf import ServiceInfo, Zeroconf
 
 logger = logging.getLogger(__name__)
 
 MOTION_PROTOCOL_VERSION = 3
 HEARTBEAT_INTERVAL = 1.0  # seconds; also what the phone's watchdog expects
+
+# Must match `iLeaderBonjourServiceType` / `iLeaderBonjourDomain` in Networking.swift.
+BONJOUR_SERVICE_TYPE = "_ileader._tcp.local."
+BONJOUR_DOMAIN = "local."
+
+# Carrier-grade NAT range (RFC 6598), used internally by some VPN clients --
+# e.g. NordVPN assigns its tunnel interface an address from here. mDNS is
+# LAN-local and can't reach a phone through a VPN tunnel anyway, so an
+# address here is never useful to advertise -- and picking one by accident
+# (e.g. via the "connect out and see what source IP you get" trick) means
+# advertising an address nothing on the LAN can actually reach.
+_CGNAT_RANGE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _local_lan_ipv4_addresses() -> list[str]:
+    """All of this host's IPv4 addresses that plausibly live on the local
+    LAN (Wi-Fi/Ethernet) -- i.e. private-range, excluding loopback and VPN
+    overlay ranges. Returns everything matching rather than a single best
+    guess, since mDNS supports advertising multiple A records."""
+    addrs: set[str] = set()
+    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        addrs.add(info[4][0])
+
+    result = []
+    for addr in addrs:
+        ip = ipaddress.ip_address(addr)
+        if not ip.is_private or ip.is_loopback or ip.is_link_local:
+            continue
+        if ip in _CGNAT_RANGE:
+            continue
+        result.append(addr)
+    return result
+
+
+def _service_display_name() -> str:
+    name = socket.gethostname()
+    for suffix in (".local.", ".local"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name
 
 
 @dataclasses.dataclass(frozen=True)
@@ -65,6 +108,9 @@ class IPhoneLeaderServer:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
+        self._zeroconf: Zeroconf | None = None
+        self._service_info: ServiceInfo | None = None
+
     # --- public sync API -----------------------------------------------
 
     def start(self) -> None:
@@ -75,10 +121,15 @@ class IPhoneLeaderServer:
         self._thread.start()
         if not self._ready.wait(timeout=5.0):
             raise RuntimeError("server failed to start within 5s")
+        # Done from this (plain) thread rather than from inside _serve(): the
+        # zeroconf sync API spins up its own event loop, which deadlocks if
+        # called from a thread that's itself blocked running one (ours).
+        self._register_zeroconf()
 
     def stop(self) -> None:
         if self._loop is None or self._thread is None:
             return
+        self._unregister_zeroconf()
         self._loop.call_soon_threadsafe(self._stop_event.set)
         self._thread.join(timeout=5.0)
         self._thread = None
@@ -127,6 +178,32 @@ class IPhoneLeaderServer:
             logger.info("IPhoneLeaderServer listening on %s:%d", self._host, self._port)
             self._ready.set()
             await self._stop_event.wait()
+
+    def _register_zeroconf(self) -> None:
+        addresses = _local_lan_ipv4_addresses()
+        if not addresses:
+            logger.warning(
+                "No LAN IPv4 address found; skipping Bonjour advertisement "
+                "(the phone will need the server host entered manually)"
+            )
+            return
+        name = f"{_service_display_name()}.{BONJOUR_SERVICE_TYPE}"
+        self._service_info = ServiceInfo(
+            BONJOUR_SERVICE_TYPE,
+            name,
+            addresses=[socket.inet_aton(a) for a in addresses],
+            port=self._port,
+        )
+        self._zeroconf = Zeroconf()
+        self._zeroconf.register_service(self._service_info)
+        logger.info("Advertising as Bonjour service %r at %s", name, addresses)
+
+    def _unregister_zeroconf(self) -> None:
+        if self._zeroconf is not None and self._service_info is not None:
+            self._zeroconf.unregister_service(self._service_info)
+            self._zeroconf.close()
+        self._zeroconf = None
+        self._service_info = None
 
     async def _handle_client(self, ws: websockets.ServerConnection) -> None:
         logger.info("iLeader connected from %s", ws.remote_address)
