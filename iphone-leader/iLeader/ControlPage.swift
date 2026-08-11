@@ -38,6 +38,16 @@ private func targetDescription(_ target: ServerTarget?) -> String {
     }
 }
 
+/// Formats the pose currently being sent over the wire, for the on-screen
+/// debug row. Matches the values `WebSocketMotionClient.send` transmits.
+private func sentPoseDebugText(_ pose: Pose?) -> String {
+    guard let pose else { return "sent pose: — (not syncing)" }
+    return String(
+        format: "sent pos: %+.3f, %+.3f, %+.3f  quat: %+.3f, %+.3f, %+.3f, %+.3f",
+        pose.tx, pose.ty, pose.tz, pose.qx, pose.qy, pose.qz, pose.qw
+    )
+}
+
 func trackingStatusLabel(_ state: ARCamera.TrackingState) -> (text: String, isNormal: Bool) {
     switch state {
     case .normal:
@@ -64,7 +74,22 @@ struct ControlPage: View {
     @StateObject private var manager = ARStreamManager()
     @State private var buttonSync = false
     @State private var toolValue: Float = 0.2
-    private enum RecordingState { case idle, recording, discarding }
+    private enum RecordingState {
+        case idle, recording, succeeding, failing, discarding
+
+        var isTransitional: Bool {
+            self == .succeeding || self == .failing || self == .discarding
+        }
+
+        var transitionalLabel: (text: String, systemImage: String) {
+            switch self {
+            case .succeeding: return ("Marking success…", "checkmark.circle")
+            case .failing: return ("Marking fail…", "xmark.circle")
+            case .discarding: return ("Discarding…", "trash")
+            case .idle, .recording: return ("", "")
+            }
+        }
+    }
     @State private var recordingState: RecordingState = .idle
     @State private var recordingButtonCoolingDown = false
     @AppStorage("syncLatchingEnabled") private var syncLatchingEnabled = false
@@ -73,8 +98,7 @@ struct ControlPage: View {
 
     @State private var robotCalibProgress: CGFloat = 0
     @State private var robotCalibTimer: Timer?
-    @State private var resetEnvProgress: CGFloat = 0
-    @State private var resetEnvTimer: Timer?
+    @State private var freeDriveActive = false
     @State private var settingsPresented = false
 
     var body: some View {
@@ -112,6 +136,17 @@ struct ControlPage: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
+            // Row 1c: Debug - pose currently being sent to the robot
+            HStack {
+                Text(sentPoseDebugText(manager.lastSentPose))
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer()
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
             // Row 2: Set Robot Home + Settings (full width)
             HStack(spacing: 12) {
                 calibButton("Set Robot Home",
@@ -122,7 +157,7 @@ struct ControlPage: View {
                                               simd_float4(-1, 0, 0, 0),
                                               simd_float4( 0, 0, 1, 0),
                                               simd_float4( 0, 0, 0, 1))
-                    manager.robotHomeCalib = manager.currentTransform * Rz90
+                    manager.setRobotHome(manager.currentTransform * Rz90)
                 }
 
                 Button {
@@ -141,24 +176,22 @@ struct ControlPage: View {
             .frame(height: 56)
             .padding(.horizontal, 32)
 
-            // Row 3: Reset Environment button
-            calibButton("Reset Environment",
-                        progress: $resetEnvProgress,
-                        timer: $resetEnvTimer,
-                        isCalibrated: false) {
-                manager.buttonResetEnv = true
-            }
-            .frame(height: 56)
-            .allowsHitTesting(manager.clientConnected)
-            .opacity(manager.clientConnected ? 1.0 : 0.4)
-            .padding(.horizontal, 32)
+            // Row 3: Free Drive toggle -- backdrivable/gravity-compensated
+            // mode so the arm can be repositioned by hand. Mutually
+            // exclusive with Sync (can't position-track and gravity-comp at
+            // the same time), enforced by disabling each while the other is on.
+            freeDriveButton()
+                .frame(height: 56)
+                .allowsHitTesting(manager.clientConnected && !buttonSync)
+                .opacity(manager.clientConnected && !buttonSync ? 1.0 : 0.4)
+                .padding(.horizontal, 32)
 
             // Row 4: Recording button
             let ready = manager.clientConnected
                 && manager.robotHomeCalib != nil
             recordingButton()
                 .frame(height: 144)
-                .allowsHitTesting(ready && recordingState != .discarding && !recordingButtonCoolingDown)
+                .allowsHitTesting(ready && !recordingState.isTransitional && !recordingButtonCoolingDown)
                 .opacity(ready ? 1.0 : 0.4)
                 .padding(.horizontal, 32)
 
@@ -170,6 +203,8 @@ struct ControlPage: View {
                     .frame(maxWidth: .infinity)
                 syncButton()
                     .frame(maxWidth: .infinity)
+                    .allowsHitTesting(!freeDriveActive)
+                    .opacity(freeDriveActive ? 0.4 : 1.0)
             }
             .frame(height: 300)
             .allowsHitTesting(ready)
@@ -185,7 +220,7 @@ struct ControlPage: View {
         }
         .onAppear {
             manager.startARSession()
-            manager.onDiscardSent = { recordingState = .idle }
+            manager.onRecordingEnded = { recordingState = .idle }
             if wsTarget == nil {
                 settingsPresented = true
             }
@@ -196,14 +231,14 @@ struct ControlPage: View {
         }
         .onChange(of: buttonSync) {
             if buttonSync {
-                // Reject re-press if less than 100ms since release
-                if let released = syncReleasedAt,
-                   Date().timeIntervalSince(released) < 0.1 {
+                // Reject re-press if less than 100ms since release, or while
+                // Free Drive holds the arm (mutually exclusive control modes)
+                if freeDriveActive || (syncReleasedAt.map { Date().timeIntervalSince($0) < 0.1 } ?? false) {
                     buttonSync = false
                     return
                 }
                 manager.buttonSync = true
-                manager.leaderHomeCalib = manager.currentTransform
+                manager.beginSyncEngagement()
             } else {
                 syncReleasedAt = Date()
                 manager.buttonSync = false
@@ -211,6 +246,7 @@ struct ControlPage: View {
             }
         }
         .onChange(of: toolValue) { manager.toolValue = toolValue }
+        .onChange(of: freeDriveActive) { manager.buttonFreeDrive = freeDriveActive }
         .onChange(of: recordingState) {
             manager.buttonRecording = (recordingState != .idle)
         }
@@ -232,9 +268,7 @@ struct ControlPage: View {
                 robotCalibTimer?.invalidate()
                 robotCalibTimer = nil
                 robotCalibProgress = 0
-                resetEnvTimer?.invalidate()
-                resetEnvTimer = nil
-                resetEnvProgress = 0
+                freeDriveActive = false
                 manager.sendZeroState()
                 manager.stopClient()
             } else if scenePhase == .active {
@@ -345,6 +379,29 @@ struct ControlPage: View {
         }
     }
 
+    // MARK: - Free Drive button
+
+    /// Toggles gravity-compensation mode: the arm goes backdrivable so it
+    /// can be repositioned by hand (e.g. resetting the scene between
+    /// episodes), same idea as `gravity_compensation.py` on the driver side.
+    private func freeDriveButton() -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            freeDriveActive.toggle()
+        } label: {
+            Label(freeDriveActive ? "Free Drive: ON" : "Free Drive",
+                  systemImage: freeDriveActive ? "hand.raised.fill" : "hand.raised")
+                .font(.caption2.bold())
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(freeDriveActive ? Color.purple : Color.secondary.opacity(0.15),
+                    in: RoundedRectangle(cornerRadius: 10))
+        .foregroundColor(freeDriveActive ? .white : .primary)
+    }
+
     // MARK: - Recording button
 
     private func startRecordingCooldown() {
@@ -373,15 +430,35 @@ struct ControlPage: View {
             .foregroundColor(.primary)
 
         case .recording:
-            // Recording state: stop (majority) + discard trash (fixed width)
-            HStack(spacing: 12) {
+            // Recording state: label the episode's outcome to end it. This is
+            // the per-episode success/fail signal HIL-SERL-style data
+            // collection needs; Discard drops the episode entirely instead.
+            HStack(spacing: 10) {
                 Button {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    recordingState = .idle
+                    // Set success signal; AR frame will clear it and then transition to idle
+                    manager.buttonSuccess = true
+                    recordingState = .succeeding
                     startRecordingCooldown()
                 } label: {
-                    Label("Stop Recording", systemImage: "stop.circle.fill")
-                        .font(.title2.bold())
+                    Label("Success", systemImage: "checkmark.circle.fill")
+                        .font(.headline.bold())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(Color.green, in: RoundedRectangle(cornerRadius: 16))
+                .foregroundColor(.white)
+
+                Button {
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    // Set fail signal; AR frame will clear it and then transition to idle
+                    manager.buttonFail = true
+                    recordingState = .failing
+                    startRecordingCooldown()
+                } label: {
+                    Label("Fail", systemImage: "xmark.circle.fill")
+                        .font(.headline.bold())
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                 }
@@ -404,13 +481,14 @@ struct ControlPage: View {
                 .buttonStyle(.plain)
                 .background(Color.secondary.opacity(0.3), in: RoundedRectangle(cornerRadius: 16))
                 .foregroundColor(.primary)
-                .frame(maxWidth: 80)
+                .frame(maxWidth: 64)
             }
 
-        case .discarding:
-            // Transitional state: recording=true + discard=true sent for one frame, then idle
+        case .succeeding, .failing, .discarding:
+            // Transitional: the outcome flag is sent for one frame, then idle.
+            let (text, icon) = recordingState.transitionalLabel
             HStack(spacing: 12) {
-                Label("Discarding…", systemImage: "trash")
+                Label(text, systemImage: icon)
                     .font(.title2.bold())
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -523,9 +601,42 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var arFps: Double = 0
     @Published var sendFps: Double = 0
     @Published var clientConnected = false
+    /// Pose most recently sent over the wire, in the same coordinate frame
+    /// and units as `WebSocketMotionClient.send`. nil whenever Sync isn't
+    /// engaged (nothing meaningful is being sent).
+    @Published var lastSentPose: Pose? = nil
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
+    /// Last commanded offset from `robotHomeCalib`. Updated continuously
+    /// while Sync is engaged; holds its last value while Sync is released
+    /// (rather than resetting), so re-engaging Sync continues from wherever
+    /// the robot was actually left instead of snapping back toward
+    /// robotHomeCalib on the first frame of the new engagement.
+    private var accumulatedRobotOffset: simd_float4x4 = matrix_identity_float4x4
+    /// `accumulatedRobotOffset`, frozen for the duration of the current Sync
+    /// engagement. This -- not `accumulatedRobotOffset` directly -- is what
+    /// each frame composes onto. Without freezing it, each frame would
+    /// compose onto the *previous frame's* already-composed result even
+    /// though both frames measure the same still-growing delta since
+    /// `leaderHomeCalib`, compounding it every frame instead of applying it
+    /// once, causing runaway drift over the course of a single hold.
+    private var engagementBaseOffset: simd_float4x4 = matrix_identity_float4x4
+
+    /// Sets the robot-home anchor and resets accumulated state, since an
+    /// offset measured from the old anchor has no meaning against a new one.
+    func setRobotHome(_ transform: simd_float4x4) {
+        robotHomeCalib = transform
+        accumulatedRobotOffset = matrix_identity_float4x4
+        engagementBaseOffset = matrix_identity_float4x4
+    }
+
+    /// Call when Sync is pressed: freezes the leader reference pose and
+    /// snapshots the base this engagement's motion will be composed onto.
+    func beginSyncEngagement() {
+        leaderHomeCalib = currentTransform
+        engagementBaseOffset = accumulatedRobotOffset
+    }
     @Published var translationUnified: Bool = {
         if UserDefaults.standard.object(forKey: "translationUnified") == nil { return true }
         return UserDefaults.standard.bool(forKey: "translationUnified")
@@ -583,8 +694,15 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     var toolValue: Float = 0.5
     var buttonRecording = false
     var buttonDiscard = false
-    var buttonResetEnv = false
-    var onDiscardSent: (() -> Void)?
+    /// Gravity-compensation ("Free Drive") toggle. Continuous, not momentary
+    /// -- sent every frame reflecting the current on/off state, unlike the
+    /// discard/success/fail flags below.
+    var buttonFreeDrive = false
+    var buttonSuccess = false
+    var buttonFail = false
+    /// Fired once the discard/success/fail flag has actually been sent for
+    /// one frame and cleared, so the UI can drop out of its transitional state.
+    var onRecordingEnded: (() -> Void)?
     var currentTransform: simd_float4x4 = matrix_identity_float4x4
     var serverStreamingEnabled = false
 
@@ -733,14 +851,22 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         let capturedDiscard = buttonDiscard
         if capturedDiscard {
             buttonDiscard = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onDiscardSent?() }
+            DispatchQueue.main.async { self.onRecordingEnded?() }
         }
-        let capturedResetEnv = buttonResetEnv
-        if capturedResetEnv {
-            buttonResetEnv = false  // momentary: clear after capture
+        let capturedFreeDrive = buttonFreeDrive
+        let capturedSuccess = buttonSuccess
+        if capturedSuccess {
+            buttonSuccess = false  // momentary: clear after capture
+            DispatchQueue.main.async { self.onRecordingEnded?() }
+        }
+        let capturedFail = buttonFail
+        if capturedFail {
+            buttonFail = false  // momentary: clear after capture
+            DispatchQueue.main.async { self.onRecordingEnded?() }
         }
         let capturedRobotHome = robotHomeCalib
         let capturedLeaderHome = leaderHomeCalib
+        let capturedEngagementBaseOffset = engagementBaseOffset
         let capturedTranslationUnified = translationUnified
         let capturedTranslationScale = translationScale
         let capturedTranslationScaleX = translationScaleX
@@ -758,7 +884,11 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             guard capturedStreamingEnabled else { return }
 
             let poseToSendMatrix: simd_float4x4?
-            if capturedSync, let robotHome = capturedRobotHome, let leaderHome = capturedLeaderHome {
+            // Defensive: Free Drive and Sync are mutually exclusive at the UI
+            // level already, but never compute a position target while Free
+            // Drive is on regardless -- the two are different arm control
+            // modes (position vs. external-effort) and must not overlap.
+            if capturedSync, !capturedFreeDrive, let robotHome = capturedRobotHome, let leaderHome = capturedLeaderHome {
                 let dp = capturedTransform.columns.3 - leaderHome.columns.3
                 func rot(_ m: simd_float4x4) -> simd_float3x3 {
                     simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
@@ -800,26 +930,42 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
                     : simd_quatf(angle: mag, axis: scaledOmega / mag)
                 var target = simd_float4x4(scaledQ)
                 target.columns.3 = SIMD4(sp.x, sp.y, sp.z, 1)
-                poseToSendMatrix = target
+                // Compose onto this engagement's frozen base rather than
+                // using `target` directly, so this is relative to wherever
+                // the robot currently is, not always relative to
+                // robotHomeCalib. The base is frozen (not re-read live) so
+                // a single continuous hold doesn't compound itself.
+                poseToSendMatrix = capturedEngagementBaseOffset * target
             } else {
                 poseToSendMatrix = nil
             }
 
-            client.send(pose: poseToSendMatrix.map(arkitToROSPose),
+            let sentPose = poseToSendMatrix.map(arkitToROSPose)
+            DispatchQueue.main.async { [weak self] in
+                self?.lastSentPose = sentPose
+                if let poseToSendMatrix {
+                    self?.accumulatedRobotOffset = poseToSendMatrix
+                }
+            }
+
+            client.send(pose: sentPose,
                         buttonSync: capturedSync, toolValue: capturedToolValue,
                         buttonRecording: capturedRecording, buttonDiscard: capturedDiscard,
-                        buttonResetEnv: capturedResetEnv, srcTimestamp: capturedFrameTimestamp)
+                        buttonFreeDrive: capturedFreeDrive, buttonSuccess: capturedSuccess,
+                        buttonFail: capturedFail, srcTimestamp: capturedFrameTimestamp)
         }
     }
 
     func sendZeroState() {
         let client = wsClient!
+        DispatchQueue.main.async { [weak self] in self?.lastSentPose = nil }
         Task.detached {
             // No ARFrame here; CACurrentMediaTime() is the same mach monotonic
             // clock as ARFrame.timestamp, so the source timestamp stays comparable.
             client.send(pose: nil,
                         buttonSync: false, toolValue: 0.2,
-                        buttonRecording: false, buttonDiscard: false, buttonResetEnv: false,
+                        buttonRecording: false, buttonDiscard: false, buttonFreeDrive: false,
+                        buttonSuccess: false, buttonFail: false,
                         srcTimestamp: CACurrentMediaTime())
         }
     }

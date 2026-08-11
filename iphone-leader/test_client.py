@@ -8,7 +8,7 @@ import msgpack
 import websockets
 
 TOGGLE_INTERVAL = 10  # seconds
-MOTION_PROTOCOL_VERSION = 3
+MOTION_PROTOCOL_VERSION = 4
 
 frame_count = 0
 last_fps_time = time.monotonic()
@@ -20,16 +20,16 @@ async def log_messages(ws):
     async for message in ws:
         vals = msgpack.unpackb(message)
         # Diagnostics frames are sent as a msgpack string; motion frames are
-        # always a 14-element array.
+        # always a 16-element array.
         if isinstance(vals, (str, bytes)):
             text = vals.decode() if isinstance(vals, bytes) else vals
             print(f"[app] {text}")
             continue
-        if len(vals) != 14:
+        if len(vals) != 16:
             print(f"Unexpected message length: {len(vals)}")
             continue
         (version, tx, ty, tz, qx, qy, qz, qw, sync, tool, recording, discard,
-         reset_env, src_ts) = vals
+         free_drive, success, fail, src_ts) = vals
         if int(version) != MOTION_PROTOCOL_VERSION:
             print(
                 f"Unexpected protocol version: {version} "
@@ -42,7 +42,8 @@ async def log_messages(ws):
             f"pos=({tx:+.3f}, {ty:+.3f}, {tz:+.3f})  "
             f"quat=({qx:+.3f}, {qy:+.3f}, {qz:+.3f}, {qw:+.3f})  "
             f"sync={int(sync)} tool={tool:+.2f} "
-            f"rec={int(recording)} discard={int(discard)} reset={int(reset_env)} "
+            f"rec={int(recording)} discard={int(discard)} free_drive={int(free_drive)} "
+            f"success={int(success)} fail={int(fail)} "
             f"src_ts={src_ts:.4f}"
         )
 

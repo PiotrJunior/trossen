@@ -30,7 +30,9 @@ from zeroconf import ServiceInfo, Zeroconf
 
 logger = logging.getLogger(__name__)
 
-MOTION_PROTOCOL_VERSION = 3
+# v4 added success/fail (episode outcome labels for HIL-SERL-style data
+# collection), extending the wire array from 14 to 16 elements.
+MOTION_PROTOCOL_VERSION = 4
 HEARTBEAT_INTERVAL = 1.0  # seconds; also what the phone's watchdog expects
 
 # Must match `iLeaderBonjourServiceType` / `iLeaderBonjourDomain` in Networking.swift.
@@ -84,7 +86,9 @@ class LeaderState:
     tool: float
     recording: bool
     discard: bool
-    reset_env: bool
+    free_drive: bool  # continuous: gravity-compensation ("Free Drive") toggle state
+    success: bool  # momentary: true for exactly one frame when "Success" is tapped
+    fail: bool  # momentary: true for exactly one frame when "Fail" is tapped
     src_timestamp: float  # ARKit capture time, phone-side monotonic clock
     recv_timestamp: float  # time.monotonic() when this frame was received
 
@@ -233,19 +237,19 @@ class IPhoneLeaderServer:
         vals = msgpack.unpackb(message)
 
         # Diagnostics frames are a msgpack string; motion frames are always a
-        # 14-element array (see MOTION_PROTOCOL_VERSION in Networking.swift).
+        # 16-element array (see MOTION_PROTOCOL_VERSION in Networking.swift).
         if isinstance(vals, (str, bytes)):
             text = vals.decode() if isinstance(vals, bytes) else vals
             logger.info("[iLeader] %s", text)
             return
 
-        if len(vals) != 14:
+        if len(vals) != 16:
             logger.warning("Unexpected message length: %d", len(vals))
             return
 
         (
             version, tx, ty, tz, qx, qy, qz, qw,
-            sync, tool, recording, discard, reset_env, src_ts,
+            sync, tool, recording, discard, free_drive, success, fail, src_ts,
         ) = vals
 
         if int(version) != MOTION_PROTOCOL_VERSION:
@@ -261,7 +265,9 @@ class IPhoneLeaderServer:
             tool=tool,
             recording=bool(recording),
             discard=bool(discard),
-            reset_env=bool(reset_env),
+            free_drive=bool(free_drive),
+            success=bool(success),
+            fail=bool(fail),
             src_timestamp=src_ts,
             recv_timestamp=time.monotonic(),
         )
@@ -283,7 +289,8 @@ if __name__ == "__main__":
                     print(
                         f"pos={state.position} quat={state.orientation} "
                         f"sync={state.sync} tool={state.tool:.2f} "
-                        f"rec={state.recording} discard={state.discard} reset={state.reset_env}"
+                        f"rec={state.recording} discard={state.discard} free_drive={state.free_drive} "
+                        f"success={state.success} fail={state.fail}"
                     )
                 time.sleep(0.1)
         except KeyboardInterrupt:

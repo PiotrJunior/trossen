@@ -4,7 +4,11 @@ import Network
 import MessagePack
 import QuartzCore
 
-private let motionProtocolVersion: Double = 3.0
+// v4 added buttonSuccess/buttonFail (episode outcome labels for HIL-SERL-style
+// data collection), extending the wire array from 14 to 16 elements. Also
+// replaced buttonResetEnv (momentary, unused/no consumer) with
+// buttonFreeDrive (continuous gravity-compensation toggle), same array slot.
+private let motionProtocolVersion: Double = 4.0
 
 /// Log level for diagnostics strings relayed to the ROS logs. The prefix is
 /// parsed and stripped by the ROS client.
@@ -107,9 +111,9 @@ final class WebSocketMotionClient: @unchecked Sendable {
         }
     }
 
-    nonisolated func send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonResetEnv: Bool, srcTimestamp: Double) {
+    nonisolated func send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonFreeDrive: Bool, buttonSuccess: Bool, buttonFail: Bool, srcTimestamp: Double) {
         queue.async { [weak self] in
-            self?._send(pose: pose, buttonSync: buttonSync, toolValue: toolValue, buttonRecording: buttonRecording, buttonDiscard: buttonDiscard, buttonResetEnv: buttonResetEnv, srcTimestamp: srcTimestamp)
+            self?._send(pose: pose, buttonSync: buttonSync, toolValue: toolValue, buttonRecording: buttonRecording, buttonDiscard: buttonDiscard, buttonFreeDrive: buttonFreeDrive, buttonSuccess: buttonSuccess, buttonFail: buttonFail, srcTimestamp: srcTimestamp)
         }
     }
 
@@ -291,12 +295,12 @@ final class WebSocketMotionClient: @unchecked Sendable {
         heartbeatWatchdogTimer = nil
     }
 
-    private func _send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonResetEnv: Bool, srcTimestamp: Double) {
+    private func _send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonFreeDrive: Bool, buttonSuccess: Bool, buttonFail: Bool, srcTimestamp: Double) {
         guard let conn = connection else { return }
 
         let p = pose ?? Pose(tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1)
-        // Homogeneous float64 array (protocol v3): widened from float32 so the
-        // absolute ARKit capture timestamp (v[13], seconds since boot) keeps
+        // Homogeneous float64 array (protocol v4): widened from float32 so the
+        // absolute ARKit capture timestamp (v[15], seconds since boot) keeps
         // sub-frame precision. ROS/Python decode every element as a double.
         let array: [Double] = [
             motionProtocolVersion,
@@ -306,7 +310,9 @@ final class WebSocketMotionClient: @unchecked Sendable {
             Double(toolValue),
             buttonRecording ? 1.0 : 0.0,
             buttonDiscard ? 1.0 : 0.0,
-            buttonResetEnv ? 1.0 : 0.0,
+            buttonFreeDrive ? 1.0 : 0.0,
+            buttonSuccess ? 1.0 : 0.0,
+            buttonFail ? 1.0 : 0.0,
             srcTimestamp,
         ]
 
