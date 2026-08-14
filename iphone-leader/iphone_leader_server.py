@@ -4,7 +4,7 @@ dials out to us instead of us dialing into the phone).
 Wraps `websockets` + asyncio behind a plain synchronous API, since the rest
 of this project (trossen_arm driver calls, control loops) is synchronous.
 
-    from iphone_leader_server import IPhoneLeaderServer
+    from iphone_leader_server import IPhoneLeaderServer, RobotMode, RobotState
 
     with IPhoneLeaderServer() as leader:
         leader.wait_for_connection()
@@ -12,12 +12,22 @@ of this project (trossen_arm driver calls, control loops) is synchronous.
             state = leader.get_state()
             if state and state.sync:
                 ...  # drive the arm from state.position / state.orientation
+
+            # Call every loop tick, regardless of Sync -- this doubles as the
+            # connection watchdog's heartbeat, so the phone needs to keep
+            # receiving it even when the arm isn't actively being teleoperated.
+            leader.send_robot_state(RobotState(
+                position=..., orientation=..., gripper_position=...,
+                mode=RobotMode.idle, streaming_enabled=True,
+                timestamp=time.monotonic(),
+            ))
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import ipaddress
 import logging
 import socket
@@ -33,7 +43,10 @@ logger = logging.getLogger(__name__)
 # v4 added success/fail (episode outcome labels for HIL-SERL-style data
 # collection), extending the wire array from 14 to 16 elements.
 MOTION_PROTOCOL_VERSION = 4
-HEARTBEAT_INTERVAL = 1.0  # seconds; also what the phone's watchdog expects
+
+# Versions the outbound (server -> phone) robot-state array independently of
+# MOTION_PROTOCOL_VERSION, which versions the inbound one.
+ROBOT_STATE_PROTOCOL_VERSION = 1
 
 # Must match `iLeaderBonjourServiceType` / `iLeaderBonjourDomain` in Networking.swift.
 BONJOUR_SERVICE_TYPE = "_ileader._tcp.local."
@@ -93,6 +106,37 @@ class LeaderState:
     recv_timestamp: float  # time.monotonic() when this frame was received
 
 
+class RobotMode(enum.IntEnum):
+    """High-level status for the phone's display -- distinct from
+    trossen_arm.Mode, which tracks joint-level control mode, not context
+    (idle is true both before configure() and while just waiting for Sync)."""
+
+    initializing = 0  # robot not yet connected/configured; a pure liveness
+    # signal sent before there's any real state to report -- this is what
+    # replaces the old heartbeat during startup.
+    idle = 1
+    moving = 2
+    free_drive = 3
+    error = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class RobotState:
+    """One outbound frame describing the robot's current state, sent to the
+    phone for its status display. Also replaces the old heartbeat: the phone
+    treats receipt of any message as proof the connection is alive, so this
+    must be sent regularly (e.g. every control loop tick) regardless of
+    whether Sync is engaged -- including with mode=initializing before the
+    arm driver is even connected."""
+
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    gripper_position: float
+    mode: RobotMode
+    streaming_enabled: bool
+    timestamp: float
+
+
 class IPhoneLeaderServer:
     """Accepts a single connection from the iLeader app and exposes its most
     recent pose/button state. Runs its own asyncio event loop on a background
@@ -105,7 +149,7 @@ class IPhoneLeaderServer:
         self._state: LeaderState | None = None
         self._state_lock = threading.Lock()
         self._connected = threading.Event()
-        self._streaming_enabled = True
+        self._ws: websockets.ServerConnection | None = None
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
@@ -152,11 +196,26 @@ class IPhoneLeaderServer:
     def wait_for_connection(self, timeout: float | None = None) -> bool:
         return self._connected.wait(timeout=timeout)
 
-    def set_streaming(self, enabled: bool) -> None:
-        """Tell the phone whether it should keep sending frames. Sent every
-        HEARTBEAT_INTERVAL seconds; the phone's watchdog treats a gap longer
-        than 2s as a dead connection."""
-        self._streaming_enabled = enabled
+    def send_robot_state(self, state: RobotState) -> None:
+        """Push one robot-state frame to the connected phone. No-ops if
+        nothing's connected. This doubles as the connection watchdog's
+        heartbeat (the phone's watchdog treats a gap longer than 2s as a
+        dead connection) -- call it on every control loop tick, not just
+        while actively teleoperating."""
+        loop, ws = self._loop, self._ws
+        if loop is None or ws is None:
+            return
+        array = [
+            ROBOT_STATE_PROTOCOL_VERSION,
+            *state.position,
+            *state.orientation,
+            state.gripper_position,
+            int(state.mode),
+            1.0 if state.streaming_enabled else 0.0,
+            state.timestamp,
+        ]
+        payload = msgpack.packb(array)
+        asyncio.run_coroutine_threadsafe(self._send(ws, payload), loop)
 
     def __enter__(self) -> IPhoneLeaderServer:
         self.start()
@@ -211,25 +270,23 @@ class IPhoneLeaderServer:
 
     async def _handle_client(self, ws: websockets.ServerConnection) -> None:
         logger.info("iLeader connected from %s", ws.remote_address)
+        self._ws = ws
         self._connected.set()
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(ws))
         try:
             async for message in ws:
                 self._handle_message(message)
         except websockets.ConnectionClosed:
             pass
         finally:
-            heartbeat_task.cancel()
             self._connected.clear()
+            self._ws = None
             with self._state_lock:
                 self._state = None
             logger.info("iLeader disconnected")
 
-    async def _heartbeat_loop(self, ws: websockets.ServerConnection) -> None:
+    async def _send(self, ws: websockets.ServerConnection, payload: bytes) -> None:
         try:
-            while True:
-                await ws.send(msgpack.packb(1 if self._streaming_enabled else 0))
-                await asyncio.sleep(HEARTBEAT_INTERVAL)
+            await ws.send(payload)
         except websockets.ConnectionClosed:
             pass
 
@@ -292,6 +349,18 @@ if __name__ == "__main__":
                         f"rec={state.recording} discard={state.discard} free_drive={state.free_drive} "
                         f"success={state.success} fail={state.fail}"
                     )
+                # No real arm driver in this standalone demo, so there's
+                # never anything but `initializing` to report -- but it must
+                # still be sent every tick, since it's now also the phone's
+                # connection watchdog heartbeat.
+                leader.send_robot_state(RobotState(
+                    position=(0.0, 0.0, 0.0),
+                    orientation=(0.0, 0.0, 0.0, 1.0),
+                    gripper_position=0.0,
+                    mode=RobotMode.initializing,
+                    streaming_enabled=True,
+                    timestamp=time.monotonic(),
+                ))
                 time.sleep(0.1)
         except KeyboardInterrupt:
             pass

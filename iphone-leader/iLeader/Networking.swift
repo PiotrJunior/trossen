@@ -28,6 +28,42 @@ struct Pose: Sendable {
     let qx, qy, qz, qw: Float
 }
 
+/// Versions the inbound (server -> phone) robot-state array independently of
+/// motionProtocolVersion, which versions the outbound one. Must match
+/// ROBOT_STATE_PROTOCOL_VERSION in iphone_leader_server.py.
+private let robotStateProtocolVersion = 1
+
+/// Mirrors RobotMode in iphone_leader_server.py.
+enum RobotMode: Int, Sendable {
+    case initializing = 0
+    case idle = 1
+    case moving = 2
+    case freeDrive = 3
+    case error = 4
+
+    var label: String {
+        switch self {
+        case .initializing: return "Initializing"
+        case .idle: return "Idle"
+        case .moving: return "Moving"
+        case .freeDrive: return "Free Drive"
+        case .error: return "Error"
+        }
+    }
+}
+
+/// One inbound frame describing the robot's actual current state, decoded
+/// from the server's robot-state array. Also serves as the connection
+/// watchdog's heartbeat now (see `_handleMessage`) -- there's no longer a
+/// separate bare heartbeat message.
+struct RobotState: Sendable {
+    let pose: Pose
+    let gripperPosition: Float
+    let mode: RobotMode
+    let streamingEnabled: Bool
+    let timestamp: Double
+}
+
 /// Bonjour service type both this app and IPhoneLeaderServer advertise/browse
 /// under. Shared constant so the two sides can't drift apart.
 let iLeaderBonjourServiceType = "_ileader._tcp"
@@ -65,6 +101,7 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private let onConnectionChange: (@Sendable (Bool) -> Void)?
     var onStreamingCommand: (@Sendable (Bool) -> Void)?
     var onFPSUpdate: (@Sendable (Double) -> Void)?
+    var onRobotStateUpdate: (@Sendable (RobotState) -> Void)?
 
     private let queue = DispatchQueue(label: "WebSocketMotionClient.queue")
 
@@ -257,14 +294,29 @@ final class WebSocketMotionClient: @unchecked Sendable {
 
     private func _handleMessage(_ data: Data) {
         lastMessageTime = CACurrentMediaTime()
-        guard let command = try? MessagePackDecoder().decode(Int.self, from: data) else { return }
-        let streaming = command == 1
+        // The server sends only one message shape now: the robot-state
+        // array (see RobotState / ROBOT_STATE_PROTOCOL_VERSION in
+        // iphone_leader_server.py). It doubles as the heartbeat, so any
+        // successfully-decoded frame -- not a distinct message type -- is
+        // what resets the watchdog above.
+        guard let vals = try? MessagePackDecoder().decode([Double].self, from: data),
+              vals.count == 12, Int(vals[0]) == robotStateProtocolVersion else { return }
+
+        let streaming = vals[10] != 0
         if !streaming {
             sendFrameCount = 0
             lastSendFPSTime = CACurrentMediaTime()
             onFPSUpdate?(0)
         }
         onStreamingCommand?(streaming)
+
+        let pose = Pose(tx: Float(vals[1]), ty: Float(vals[2]), tz: Float(vals[3]),
+                         qx: Float(vals[4]), qy: Float(vals[5]), qz: Float(vals[6]), qw: Float(vals[7]))
+        let mode = RobotMode(rawValue: Int(vals[9])) ?? .error
+        onRobotStateUpdate?(RobotState(
+            pose: pose, gripperPosition: Float(vals[8]), mode: mode,
+            streamingEnabled: streaming, timestamp: vals[11]
+        ))
     }
 
     // MARK: - Heartbeat watchdog

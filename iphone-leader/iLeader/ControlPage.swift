@@ -48,6 +48,28 @@ private func sentPoseDebugText(_ pose: Pose?) -> String {
     )
 }
 
+/// Formats the robot's actual reported state, for the on-screen debug row.
+private func robotStateDebugText(_ state: RobotState?) -> String {
+    guard let state else { return "robot: — (no data)" }
+    let p = state.pose
+    return String(
+        format: "robot [%@] pos: %+.3f, %+.3f, %+.3f  tool: %.2f",
+        state.mode.label, p.tx, p.ty, p.tz, state.gripperPosition
+    )
+}
+
+/// Meters; must match GRIPPER_CLOSED_M / GRIPPER_OPEN_M in teleop_control.py,
+/// which is what actually reports RobotState.gripperPosition.
+private let gripperClosedM: Float = 0.0
+private let gripperOpenM: Float = 0.04
+
+/// Normalizes a reported gripper position (meters) to the Tool slider's
+/// 0...1 fraction.
+private func gripperFraction(_ meters: Float) -> Float {
+    guard gripperOpenM > gripperClosedM else { return 0 }
+    return max(0, min(1, (meters - gripperClosedM) / (gripperOpenM - gripperClosedM)))
+}
+
 func trackingStatusLabel(_ state: ARCamera.TrackingState) -> (text: String, isNormal: Bool) {
     switch state {
     case .normal:
@@ -147,6 +169,17 @@ struct ControlPage: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
+            // Row 1d: Debug - robot's actual reported position and status
+            HStack {
+                Text(robotStateDebugText(manager.lastRobotState))
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer()
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
             // Row 2: Set Robot Home + Settings (full width)
             HStack(spacing: 12) {
                 calibButton("Set Robot Home",
@@ -199,7 +232,7 @@ struct ControlPage: View {
 
             // Row 5: Tool slider on left half, Sync on right half
             HStack(spacing: 12) {
-                toolSlider(value: $toolValue)
+                toolSlider(value: $toolValue, actualValue: manager.lastRobotState.map { gripperFraction($0.gripperPosition) })
                     .frame(maxWidth: .infinity)
                 syncButton()
                     .frame(maxWidth: .infinity)
@@ -321,8 +354,8 @@ struct ControlPage: View {
 
     // MARK: - Tool slider
 
-    private func toolSlider(value: Binding<Float>) -> some View {
-        ToolSlider(value: value)
+    private func toolSlider(value: Binding<Float>, actualValue: Float?) -> some View {
+        ToolSlider(value: value, actualValue: actualValue)
     }
 
     // MARK: - Sync button
@@ -561,6 +594,10 @@ struct ControlPage: View {
 
 private struct ToolSlider: View {
     @Binding var value: Float
+    /// Actual gripper position reported back by the robot (0...1, already
+    /// normalized), drawn as a marker line over the commanded fill. nil
+    /// while no robot state has been received yet.
+    var actualValue: Float?
 
     var body: some View {
         GeometryReader { geo in
@@ -576,6 +613,14 @@ private struct ToolSlider: View {
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(width: geo.size.width, height: fillHeight)
+
+                if let actualValue {
+                    let actualFrac = CGFloat(max(0, min(1, actualValue)))
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: geo.size.width, height: 3)
+                        .offset(y: -actualFrac * h)
+                }
 
                 Text("Tool")
                     .font(.title.bold())
@@ -605,6 +650,9 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     /// and units as `WebSocketMotionClient.send`. nil whenever Sync isn't
     /// engaged (nothing meaningful is being sent).
     @Published var lastSentPose: Pose? = nil
+    /// Robot's actual reported state, decoded from the server's robot-state
+    /// messages. nil until the first one arrives after connecting.
+    @Published var lastRobotState: RobotState? = nil
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
@@ -738,6 +786,9 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         }
         wsClient.onFPSUpdate = { [weak self] fps in
             DispatchQueue.main.async { self?.sendFps = fps }
+        }
+        wsClient.onRobotStateUpdate = { [weak self] state in
+            DispatchQueue.main.async { self?.lastRobotState = state }
         }
         wsClient.start()
         session.delegate = self
