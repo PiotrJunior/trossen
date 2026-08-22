@@ -61,14 +61,43 @@ BONJOUR_DOMAIN = "local."
 _CGNAT_RANGE = ipaddress.ip_network("100.64.0.0/10")
 
 
+def _route_probe_ipv4_addresses() -> set[str]:
+    """Source addresses the routing table would pick to reach a few common
+    private ranges. Nothing is transmitted -- connect() on a UDP socket only
+    resolves the route. Probing several targets rather than one public
+    address surfaces more than one interface, so this doesn't hinge on
+    whichever interface currently owns the default route (on this machine
+    that can be a VPN tunnel, which is what the CGNAT filter below drops)."""
+    found: set[str] = set()
+    for target in ("192.168.1.1", "10.0.0.1", "172.16.0.1", "8.8.8.8"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((target, 9))  # port 9 = discard; never actually used
+            found.add(sock.getsockname()[0])
+        except OSError:
+            pass  # no route to that range -- just means no interface there
+        finally:
+            sock.close()
+    return found
+
+
 def _local_lan_ipv4_addresses() -> list[str]:
     """All of this host's IPv4 addresses that plausibly live on the local
     LAN (Wi-Fi/Ethernet) -- i.e. private-range, excluding loopback and VPN
     overlay ranges. Returns everything matching rather than a single best
     guess, since mDNS supports advertising multiple A records."""
     addrs: set[str] = set()
-    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-        addrs.add(info[4][0])
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except socket.gaierror:
+        # A machine can't always resolve its own name -- macOS fails here
+        # when mDNS has no usable interface to answer its .local name on,
+        # e.g. right after a network change or with Wi-Fi down. Not fatal:
+        # the route probe below can still find usable addresses.
+        logger.debug("Could not resolve own hostname %r", socket.gethostname())
+
+    addrs |= _route_probe_ipv4_addresses()
 
     result = []
     for addr in addrs:
@@ -111,9 +140,8 @@ class RobotMode(enum.IntEnum):
     trossen_arm.Mode, which tracks joint-level control mode, not context
     (idle is true both before configure() and while just waiting for Sync)."""
 
-    initializing = 0  # robot not yet connected/configured; a pure liveness
-    # signal sent before there's any real state to report -- this is what
-    # replaces the old heartbeat during startup.
+    initializing = 0  # robot not yet connected/configured; a pure
+    # liveness signal sent before there's any real state to report.
     idle = 1
     moving = 2
     free_drive = 3
@@ -243,23 +271,42 @@ class IPhoneLeaderServer:
             await self._stop_event.wait()
 
     def _register_zeroconf(self) -> None:
-        addresses = _local_lan_ipv4_addresses()
-        if not addresses:
-            logger.warning(
-                "No LAN IPv4 address found; skipping Bonjour advertisement "
-                "(the phone will need the server host entered manually)"
+        """Advertise over Bonjour so the phone can discover us by name.
+
+        Best-effort by design: discovery is a convenience, and the phone can
+        always be pointed at a manual host:port. Nothing in here is allowed
+        to stop the server from accepting connections.
+        """
+        try:
+            addresses = _local_lan_ipv4_addresses()
+            if not addresses:
+                logger.warning(
+                    "No LAN IPv4 address found; skipping Bonjour advertisement "
+                    "(the phone will need the server host entered manually)"
+                )
+                return
+            name = f"{_service_display_name()}.{BONJOUR_SERVICE_TYPE}"
+            self._service_info = ServiceInfo(
+                BONJOUR_SERVICE_TYPE,
+                name,
+                addresses=[socket.inet_aton(a) for a in addresses],
+                port=self._port,
             )
-            return
-        name = f"{_service_display_name()}.{BONJOUR_SERVICE_TYPE}"
-        self._service_info = ServiceInfo(
-            BONJOUR_SERVICE_TYPE,
-            name,
-            addresses=[socket.inet_aton(a) for a in addresses],
-            port=self._port,
-        )
-        self._zeroconf = Zeroconf()
-        self._zeroconf.register_service(self._service_info)
-        logger.info("Advertising as Bonjour service %r at %s", name, addresses)
+            self._zeroconf = Zeroconf()
+            self._zeroconf.register_service(self._service_info)
+            logger.info("Advertising as Bonjour service %r at %s", name, addresses)
+        except Exception as e:
+            # Seen in practice: the host can't resolve its own name, or a
+            # leftover process still holds this service name
+            # (NonUniqueNameException). Either way, carry on unadvertised.
+            logger.warning(
+                "Bonjour advertisement failed (%s); the phone will need the "
+                "server host entered manually", e
+            )
+            self._service_info = None
+            if self._zeroconf is not None:
+                self._zeroconf.close()
+                self._zeroconf = None
 
     def _unregister_zeroconf(self) -> None:
         if self._zeroconf is not None and self._service_info is not None:
