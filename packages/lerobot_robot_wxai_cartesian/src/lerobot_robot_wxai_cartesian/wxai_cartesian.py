@@ -1,0 +1,264 @@
+"""WidowX AI arm driven in Cartesian space, as a LeRobot Robot plugin."""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+import numpy as np
+import trossen_arm
+from lerobot.cameras.utils import make_cameras_from_configs
+from lerobot.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+from lerobot.robots.robot import Robot
+
+from .config_wxai_cartesian import JOINT_NAMES, WXAICartesianConfig
+from .kinematics import clamp_workspace, ensure_finite, goal_time_for
+
+logger = logging.getLogger(__name__)
+
+_EE_KEYS = ["ee.x", "ee.y", "ee.z", "ee.rx", "ee.ry", "ee.rz"]
+_GRIPPER_KEY = "gripper.pos"
+
+_INTERPOLATION = {
+    "cartesian": trossen_arm.InterpolationSpace.cartesian,
+    "joint": trossen_arm.InterpolationSpace.joint,
+}
+
+
+class WXAICartesian(Robot):
+    config_class = WXAICartesianConfig
+    name = "wxai_cartesian"
+
+    def __init__(self, config: WXAICartesianConfig):
+        super().__init__(config)
+        self.config = config
+        self.driver = trossen_arm.TrossenArmDriver()
+        self.cameras = make_cameras_from_configs(config.cameras)
+        self._is_connected = False
+
+        # get_observation() runs immediately before send_action() every tick,
+        # so the pose read there is reused instead of a second round-trip.
+        # Guarded by an age check so the class stays correct if called outside
+        # that loop (lerobot-replay, or any future async path).
+        self._last_cartesian: np.ndarray | None = None
+        self._last_cartesian_t: float = 0.0
+
+    # ------------------------------------------------------------------
+    # Feature dicts -- computed from config, which is what makes the
+    # 3/6-DOF and gripper switches work.
+    # ------------------------------------------------------------------
+
+    @property
+    def action_features(self) -> dict:
+        keys = _EE_KEYS[:3] if self.config.dof == 3 else list(_EE_KEYS)
+        if self.config.gripper_enabled:
+            keys.append(_GRIPPER_KEY)
+        return dict.fromkeys(keys, float)
+
+    @property
+    def observation_features(self) -> dict:
+        # Deliberately NOT reduced in 3-DOF mode. Joint positions are always
+        # recorded so IK branch flips stay detectable after the fact and a
+        # joint-space retrain remains possible without re-collecting data.
+        features: dict[str, Any] = {f"{name}.pos": float for name in JOINT_NAMES}
+        features |= dict.fromkeys(_EE_KEYS, float)
+        if self.config.gripper_enabled:
+            features[_GRIPPER_KEY] = float
+        for name, camera in self.cameras.items():
+            features[name] = (camera.height, camera.width, 3)
+        return features
+
+    @property
+    def is_connected(self) -> bool:
+        return self._is_connected and all(c.is_connected for c in self.cameras.values())
+
+    @property
+    def is_calibrated(self) -> bool:
+        # The WidowX AI calibrates in firmware; LeRobot's motor-calibration
+        # flow does not apply. Not a stub.
+        return True
+
+    def calibrate(self) -> None:
+        logger.info("%s calibrates in firmware; nothing to do here", self.name)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def connect(self, calibrate: bool = True) -> None:
+        if self.is_connected:
+            raise DeviceAlreadyConnectedError(f"{self} already connected")
+
+        self.driver.configure(
+            trossen_arm.Model.wxai_v0,
+            trossen_arm.StandardEndEffector.wxai_v0_follower,
+            self.config.ip_address,
+            True,  # clear_error, so a previous crash does not block startup
+        )
+        self._is_connected = True
+
+        self.configure()
+
+        limits = self.driver.get_joint_limits()
+        logger.info(
+            "joint limits in force (factory, untouched): %s",
+            [
+                f"{n}: pos[{l.position_min:.4f},{l.position_max:.4f}]±{l.position_tolerance:.4f} "
+                f"vel<{l.velocity_max:.4f}±{l.velocity_tolerance:.4f} "
+                f"eff<{l.effort_max:.2f}±{l.effort_tolerance:.2f}"
+                for n, l in zip(JOINT_NAMES, limits)
+            ],
+        )
+
+        self._goto_home()
+        self._assert_home_inside_workspace()
+
+        for camera in self.cameras.values():
+            camera.connect()
+
+        logger.info(
+            "%s connected: action space %s (dof=%d, gripper_enabled=%s)",
+            self.name,
+            list(self.action_features),
+            self.config.dof,
+            self.config.gripper_enabled,
+        )
+
+    def configure(self) -> None:
+        """Idempotent runtime setup. Also re-run after error recovery, since
+        the pinned gripper position is runtime state."""
+        self._ensure_connected()
+        if not self.config.gripper_enabled:
+            gripper_limit = self.driver.get_joint_limits()[-1]
+            pinned = self.config.gripper_fixed_position_m
+            if not (gripper_limit.position_min <= pinned <= gripper_limit.position_max):
+                raise ValueError(
+                    f"gripper_fixed_position_m={pinned} is outside the gripper's "
+                    f"limits [{gripper_limit.position_min}, {gripper_limit.position_max}]"
+                )
+            self.driver.set_gripper_position(pinned)
+            logger.info("gripper disabled, pinned at %.4f m", pinned)
+
+    def disconnect(self) -> None:
+        if not self._is_connected:
+            return
+        try:
+            self._goto_home()
+            self.driver.set_all_modes(trossen_arm.Mode.idle)
+        finally:
+            self.driver.cleanup()
+            self._is_connected = False
+            self._last_cartesian = None
+            for camera in self.cameras.values():
+                if camera.is_connected:
+                    camera.disconnect()
+
+    # ------------------------------------------------------------------
+    # Per-tick
+    # ------------------------------------------------------------------
+
+    def get_observation(self) -> dict[str, Any]:
+        self._ensure_connected()
+
+        joints = np.asarray(self.driver.get_all_positions(), dtype=float)
+        cartesian = np.asarray(self.driver.get_cartesian_positions(), dtype=float)
+        self._last_cartesian = cartesian
+        self._last_cartesian_t = time.monotonic()
+
+        observation: dict[str, Any] = {
+            f"{name}.pos": float(value) for name, value in zip(JOINT_NAMES, joints)
+        }
+        observation |= {key: float(v) for key, v in zip(_EE_KEYS, cartesian)}
+        if self.config.gripper_enabled:
+            observation[_GRIPPER_KEY] = float(joints[-1])
+        for name, camera in self.cameras.items():
+            observation[name] = camera.async_read()
+        return observation
+
+    def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_connected()
+
+        missing = set(self.action_features) - set(action)
+        if missing:
+            raise ValueError(f"action is missing {sorted(missing)}")
+
+        translation = [float(action[k]) for k in _EE_KEYS[:3]]
+        if self.config.dof == 6:
+            rotation = [float(action[k]) for k in _EE_KEYS[3:]]
+        else:
+            rotation = list(self.config.fixed_orientation_rotvec)
+        goal = np.array([*translation, *rotation], dtype=float)
+
+        # Before anything reaches the driver. Clamping is NOT a NaN guard:
+        # min(max(nan, lo), hi) propagates NaN straight through.
+        ensure_finite("action", goal)
+        if self.config.gripper_enabled:
+            ensure_finite(_GRIPPER_KEY, [action[_GRIPPER_KEY]])
+
+        goal = clamp_workspace(
+            goal, self.config.safety.workspace_min_m, self.config.safety.workspace_max_m
+        )
+
+        current = self._current_cartesian()
+        # Timing comes from the FINAL goal: computing it from the unclamped
+        # target would ask for a shorter move than planned and overspeed its tail.
+        seconds = goal_time_for(
+            current,
+            goal,
+            max_ee_linear_speed_m_s=self.config.safety.max_ee_linear_speed_m_s,
+            max_ee_angular_speed_rad_s=self.config.safety.max_ee_angular_speed_rad_s,
+            min_time_s=1.0 / self.config.loop_rate,
+        )
+
+        self.driver.set_cartesian_positions(
+            goal.tolist(),
+            _INTERPOLATION[self.config.interpolation_space],
+            goal_time=seconds,
+            blocking=False,  # LeRobot owns the loop timing
+        )
+        if self.config.gripper_enabled:
+            self.driver.set_gripper_position(float(action[_GRIPPER_KEY]))
+
+        # Post-clamp values, so the dataset records what the arm was actually
+        # told rather than what the teleoperator asked for.
+        features = self.action_features
+        sent = {k: float(v) for k, v in zip(_EE_KEYS, goal) if k in features}
+        if self.config.gripper_enabled:
+            sent[_GRIPPER_KEY] = float(action[_GRIPPER_KEY])
+        return sent
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _ensure_connected(self) -> None:
+        if not self._is_connected:
+            raise DeviceNotConnectedError(f"{self} is not connected; call connect() first")
+
+    def _current_cartesian(self) -> np.ndarray:
+        max_age = 1.5 / self.config.loop_rate
+        if self._last_cartesian is None or time.monotonic() - self._last_cartesian_t > max_age:
+            return np.asarray(self.driver.get_cartesian_positions(), dtype=float)
+        return self._last_cartesian
+
+    def _goto_home(self) -> None:
+        self.driver.set_all_positions(
+            self.config.home_joints,
+            goal_time=self.config.home_goal_time_s,
+            blocking=True,
+        )
+
+    def _assert_home_inside_workspace(self) -> None:
+        if self.config.safety.workspace_min_m is None:
+            return
+        pose = np.asarray(self.driver.get_cartesian_positions(), dtype=float)
+        clamped = clamp_workspace(
+            pose, self.config.safety.workspace_min_m, self.config.safety.workspace_max_m
+        )
+        if not np.allclose(pose[:3], clamped[:3]):
+            raise ValueError(
+                f"home_joints puts the tool at {pose[:3].tolist()}, outside the "
+                f"workspace box [{self.config.safety.workspace_min_m}, "
+                f"{self.config.safety.workspace_max_m}]. Widen the box or move home."
+            )
