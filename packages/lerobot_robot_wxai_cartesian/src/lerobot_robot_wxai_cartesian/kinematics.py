@@ -84,6 +84,16 @@ def matrix_to_cartesian(m: np.ndarray) -> np.ndarray:
     return np.concatenate([m[:3, 3], matrix_to_rotvec(m[:3, :3])])
 
 
+def compose_cartesian(base, offset) -> np.ndarray:
+    """Pose ``offset`` expressed relative to pose ``base``, both as 6-vectors.
+
+    ``T_base_result = T_base @ T_offset`` -- right multiplication, so the
+    offset is interpreted in ``base``'s own frame. Used to place the home pose
+    relative to the tool pose at ZERO_JOINTS.
+    """
+    return matrix_to_cartesian(cartesian_to_matrix(base) @ cartesian_to_matrix(offset))
+
+
 def geodesic_angle(rotvec_a, rotvec_b) -> float:
     """Smallest angle in radians between two orientations, in [0, pi].
 

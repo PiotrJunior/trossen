@@ -26,6 +26,7 @@ sys.modules[_spec.name] = kinematics
 _spec.loader.exec_module(kinematics)
 
 cartesian_to_matrix = kinematics.cartesian_to_matrix
+compose_cartesian = kinematics.compose_cartesian
 clamp_workspace = kinematics.clamp_workspace
 ensure_finite = kinematics.ensure_finite
 geodesic_angle = kinematics.geodesic_angle
@@ -206,6 +207,32 @@ def test_cartesian_matrix_roundtrip():
         back = matrix_to_cartesian(cartesian_to_matrix(cartesian))
         assert np.allclose(back[:3], cartesian[:3], atol=1e-12)
         assert geodesic_angle(back[3:], cartesian[3:]) < ROTATION_ATOL_RAD
+
+
+def test_compose_cartesian_identity_offset_is_a_noop():
+    """home_offset of all zeros must mean home == zero, exactly."""
+    rng = np.random.default_rng(7)
+    for rotvec in _random_rotvecs(rng, 200):
+        zero = np.concatenate([rng.uniform(-1, 1, 3), rotvec])
+        home = compose_cartesian(zero, np.zeros(6))
+        assert np.allclose(home[:3], zero[:3], atol=1e-12)
+        assert geodesic_angle(home[3:], zero[3:]) < ROTATION_ATOL_RAD
+
+
+def test_compose_cartesian_is_body_frame():
+    """The offset is interpreted in the base pose's OWN frame (right multiply),
+    so a +x offset follows the tool's orientation, not the robot base's."""
+    # zero pose rotated +90 deg about base z, at the origin
+    zero = np.array([0.0, 0.0, 0.0, 0.0, 0.0, np.pi / 2])
+    home = compose_cartesian(zero, np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    # +x in the rotated frame points along +y in the base frame
+    assert np.allclose(home[:3], [0.0, 0.1, 0.0], atol=1e-9), home[:3]
+
+
+def test_compose_cartesian_translation_only():
+    zero = np.array([0.3, -0.1, 0.2, 0.0, 0.0, 0.0])
+    home = compose_cartesian(zero, np.array([0.0, 0.0, 0.15, 0.0, 0.0, 0.0]))
+    assert np.allclose(home, [0.3, -0.1, 0.35, 0, 0, 0], atol=1e-12)
 
 
 def test_pose_composition_matches_teleop_reanchoring():

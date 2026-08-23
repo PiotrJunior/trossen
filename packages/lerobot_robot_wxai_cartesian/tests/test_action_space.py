@@ -5,6 +5,7 @@ cleanly until the package is synced. The pure math in test_kinematics.py has
 no such dependency and always runs.
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 try:
     from lerobot_robot_wxai_cartesian.config_wxai_cartesian import (
         JOINT_NAMES,
+        ZERO_JOINTS,
         SafetyConfig,
         WXAICartesianConfig,
     )
@@ -36,29 +38,47 @@ def test_action_space_shapes():
         (3, True): ["ee.x", "ee.y", "ee.z", "gripper.pos"],
         (3, False): ["ee.x", "ee.y", "ee.z"],
     }
-    for (dof, gripper), keys in expected.items():
-        robot = _robot(dof=dof, gripper_enabled=gripper)
-        assert list(robot.action_features) == keys, (dof, gripper)
+    for (dofs, gripper), keys in expected.items():
+        robot = _robot(control_dofs=dofs, gripper_enabled=gripper)
+        assert list(robot.action_features) == keys, (dofs, gripper)
 
 
-def test_observation_stays_full_rank_in_3dof():
-    """Joints and the full 6-DOF pose are always recorded, so IK branch flips
-    stay detectable and a joint-space retrain needs no new data."""
-    robot = _robot(dof=3, gripper_enabled=False)
-    features = robot.observation_features
-    for name in JOINT_NAMES:
-        assert f"{name}.pos" in features
-    for key in ("ee.x", "ee.y", "ee.z", "ee.rx", "ee.ry", "ee.rz"):
-        assert key in features
-    # the one exception: a disabled gripper would be a constant column
-    assert "gripper.pos" not in features
+def test_observation_is_complete_and_config_independent():
+    """An observation is what the robot IS, so it must not vary with config.
+
+    Every channel is recorded even when pinned: recording is one-way, and a
+    degenerate normalisation statistic is a training-time filter, not a reason
+    to lose the data permanently.
+    """
+    expected = (
+        [f"{name}.pos" for name in JOINT_NAMES]
+        + ["ee.x", "ee.y", "ee.z", "ee.rx", "ee.ry", "ee.rz"]
+        + ["gripper.pos"]
+    )
+    seen = [
+        list(_robot(control_dofs=dofs, gripper_enabled=g).observation_features)
+        for dofs in (3, 6)
+        for g in (True, False)
+    ]
+    for features in seen:
+        assert features == expected
+    assert all(f == seen[0] for f in seen), "observation space must not depend on config"
+
+
+def test_zero_joints_is_not_configurable():
+    """ZERO_JOINTS defines the frame home_offset and the box are measured in,
+    so it is part of the data format rather than a preference."""
+    assert ZERO_JOINTS == (0.0, math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0, 0.0)
+    assert not hasattr(WXAICartesianConfig(ip_address="x"), "zero_joints")
+    assert isinstance(ZERO_JOINTS, tuple), "immutable so it cannot be edited in place"
 
 
 def test_config_validation():
     for kwargs in (
-        {"dof": 4},
+        {"control_dofs": 4},
         {"loop_rate": 0},
-        {"home_joints": [0.0]},
+        {"home_offset": (0.0, 0.0, 0.0)},
+        {"zero_goal_time_s": 0.0},
         {"interpolation_space": "screw"},
     ):
         try:

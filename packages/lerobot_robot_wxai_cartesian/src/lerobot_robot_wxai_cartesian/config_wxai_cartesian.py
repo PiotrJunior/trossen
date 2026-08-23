@@ -1,7 +1,20 @@
 """Config for the WidowX AI Cartesian robot plugin.
 
-Every field here becomes a CLI flag automatically via draccus:
-``--robot.dof=3``, ``--robot.safety.max_ee_linear_speed_m_s=0.1``, and so on.
+Every field becomes a CLI flag automatically via draccus:
+``--robot.control_dofs=3``, ``--robot.safety.max_ee_linear_speed_m_s=0.1``.
+
+Two reference poses, and the distinction matters:
+
+``ZERO_JOINTS``
+    A fixed joint configuration, NOT configurable. It is the origin every
+    other pose in this config is measured from, so it has to be a constant --
+    if it moved, every home offset and workspace box in every recorded
+    dataset would silently mean something different.
+
+``home_offset``
+    A Cartesian pose relative to the pose the tool reaches at ``ZERO_JOINTS``.
+    This is the configurable working pose, and in 3-DOF mode its orientation
+    is what the tool is pinned to.
 """
 
 from __future__ import annotations
@@ -28,6 +41,11 @@ JOINT_NAMES = [
     "left_carriage_joint",
 ]
 
+# The reference configuration. Deliberately a module constant with no config
+# override: it defines the frame that `home_offset` and the workspace box are
+# expressed in, so it is part of the data format, not a preference.
+ZERO_JOINTS: tuple[float, ...] = (0.0, math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0, 0.0)
+
 
 @dataclass
 class SafetyConfig:
@@ -53,9 +71,15 @@ class SafetyConfig:
     max_ee_linear_speed_m_s: float = 0.25
     max_ee_angular_speed_rad_s: float = 1.5
 
-    # Axis-aligned box in the ROBOT BASE frame, metres, applied to the TOOL
-    # ORIGIN only -- the elbow can still swing outside it. Not a safety cage.
-    # None on either bound disables the check.
+    # Axis-aligned box for the TOOL ORIGIN, metres, as offsets from the tool
+    # position at ZERO_JOINTS. Axes stay parallel to the ROBOT BASE frame --
+    # only the origin is translated. That is deliberate: a box is used to keep
+    # the tool off a table or out of a wall, and "below" or "in front" are
+    # base-frame notions. Rotating the box into the zero frame would make
+    # those meaningless.
+    #
+    # Bounds the tool origin only; the elbow can still swing outside. Not a
+    # safety cage. None on either bound disables the check.
     workspace_min_m: tuple[float, float, float] | None = None
     workspace_max_m: tuple[float, float, float] | None = None
 
@@ -87,25 +111,35 @@ class WXAICartesianConfig(RobotConfig):
     ip_address: str
 
     # --- action space --------------------------------------------------
-    # 6 = full pose. 3 = translation only, orientation pinned to
-    # fixed_orientation_rotvec for the whole episode.
+    # 6 = full pose. 3 = translation only, with the orientation pinned to the
+    # orientation of the home pose for the whole episode.
     #
     # This changes action_features, which is part of the DATASET SCHEMA:
     # datasets recorded under different settings cannot be merged, and replay
     # or eval must use the same flags as recording.
-    dof: int = 6
+    #
+    # 3 DOF is not automatically safer: pinning the orientation means IK must
+    # satisfy it at every commanded position, so positions that are reachable
+    # on their own can be jointly unreachable with that orientation held.
+    control_dofs: Literal[3, 6] = 6
 
-    # Used ONLY when dof == 3. Angle-axis in the robot base frame, radians.
-    # Note 3-DOF is not automatically safer: pinning the orientation means IK
-    # must satisfy it at every commanded position, so combinations that are
-    # individually reachable can be jointly unreachable.
-    fixed_orientation_rotvec: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Home pose, as [x, y, z, rx, ry, rz] RELATIVE TO the tool pose at
+    # ZERO_JOINTS: T_base_home = T_base_zero @ T_zero_home. Translation in m,
+    # orientation as an angle-axis rotation vector in rad.
+    #
+    # Full rigid composition, unlike the workspace box above, because home
+    # needs an orientation and composing poses is the natural way to say
+    # "this pose, relative to that one". All-zeros means home == zero.
+    home_offset: tuple[float, float, float, float, float, float] = (0.0,) * 6
 
     # False = the gripper is still PHYSICALLY ATTACHED, just not commanded;
-    # it is pinned at gripper_fixed_position_m. This is NOT the same as the
-    # driver's StandardEndEffector.no_gripper, which means the assembly has
-    # been removed -- using that with the gripper still bolted on makes
-    # inverse dynamics under-compensate and the arm sags.
+    # it is pinned at gripper_fixed_position_m. This is NOT the driver's
+    # StandardEndEffector.no_gripper, which means the assembly has been
+    # removed -- using that with the gripper still bolted on makes inverse
+    # dynamics under-compensate and the arm sags.
+    #
+    # Note this only removes the gripper from the ACTION space. It is still
+    # observed; see WXAICartesian.observation_features.
     gripper_enabled: bool = True
     gripper_fixed_position_m: float = 0.0
 
@@ -119,9 +153,8 @@ class WXAICartesianConfig(RobotConfig):
     interpolation_space: Literal["cartesian", "joint"] = "cartesian"
 
     loop_rate: int = 30
-    home_joints: list[float] = field(
-        default_factory=lambda: [0.0, math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0, 0.0]
-    )
+    # Startup is always ZERO_JOINTS first (joint space), then home (Cartesian).
+    zero_goal_time_s: float = 3.0
     home_goal_time_s: float = 2.0
 
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
@@ -131,14 +164,14 @@ class WXAICartesianConfig(RobotConfig):
         # silently bypass base validation.
         super().__post_init__()
 
-        if self.dof not in (3, 6):
-            raise ValueError(f"dof must be 3 or 6, got {self.dof}")
+        if self.control_dofs not in (3, 6):
+            raise ValueError(f"control_dofs must be 3 or 6, got {self.control_dofs}")
         if self.loop_rate <= 0:
             raise ValueError("loop_rate must be > 0")
-        if len(self.home_joints) != len(JOINT_NAMES):
-            raise ValueError(
-                f"home_joints must have {len(JOINT_NAMES)} entries, got {len(self.home_joints)}"
-            )
+        if len(self.home_offset) != 6:
+            raise ValueError(f"home_offset must have 6 entries, got {len(self.home_offset)}")
+        if self.zero_goal_time_s <= 0 or self.home_goal_time_s <= 0:
+            raise ValueError("zero_goal_time_s and home_goal_time_s must be > 0")
         if self.interpolation_space not in ("cartesian", "joint"):
             raise ValueError(
                 f'interpolation_space must be "cartesian" or "joint", '
@@ -147,21 +180,15 @@ class WXAICartesianConfig(RobotConfig):
 
         # Warn about settings that are silently ignored, rather than letting
         # someone believe a value took effect.
-        if self.dof == 6 and any(v != 0.0 for v in self.fixed_orientation_rotvec):
-            logger.warning(
-                "fixed_orientation_rotvec=%s is ignored when dof=6 "
-                "(orientation comes from the action)",
-                self.fixed_orientation_rotvec,
-            )
         if self.gripper_enabled and self.gripper_fixed_position_m != 0.0:
             logger.warning(
                 "gripper_fixed_position_m=%s is ignored when gripper_enabled=True",
                 self.gripper_fixed_position_m,
             )
-        if math.hypot(*self.fixed_orientation_rotvec) > math.pi:
+        if math.hypot(*self.home_offset[3:]) > math.pi:
             logger.warning(
-                "fixed_orientation_rotvec has magnitude > pi; valid but "
-                "non-canonical, the equivalent rotation below pi may be clearer"
+                "home_offset rotation has magnitude > pi; valid but non-canonical, "
+                "the equivalent rotation below pi may be clearer"
             )
         if self.interpolation_space == "joint":
             logger.warning(

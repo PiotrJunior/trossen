@@ -12,8 +12,8 @@ from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 from lerobot.robots.robot import Robot
 
-from .config_wxai_cartesian import JOINT_NAMES, WXAICartesianConfig
-from .kinematics import clamp_workspace, ensure_finite, goal_time_for
+from .config_wxai_cartesian import JOINT_NAMES, ZERO_JOINTS, WXAICartesianConfig
+from .kinematics import clamp_workspace, compose_cartesian, ensure_finite, goal_time_for
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,14 @@ class WXAICartesian(Robot):
         self._last_cartesian: np.ndarray | None = None
         self._last_cartesian_t: float = 0.0
 
+        # Resolved at connect(), once the arm has actually reached ZERO_JOINTS
+        # and reported where that puts the tool. Forward kinematics is not
+        # duplicated here -- the arm is asked.
+        self._zero_pose: np.ndarray | None = None      # tool pose at ZERO_JOINTS, base frame
+        self._home_pose: np.ndarray | None = None      # zero_pose @ home_offset, base frame
+        self._box_lo: np.ndarray | None = None         # absolute, base frame
+        self._box_hi: np.ndarray | None = None
+
     # ------------------------------------------------------------------
     # Feature dicts -- computed from config, which is what makes the
     # 3/6-DOF and gripper switches work.
@@ -51,20 +59,30 @@ class WXAICartesian(Robot):
 
     @property
     def action_features(self) -> dict:
-        keys = _EE_KEYS[:3] if self.config.dof == 3 else list(_EE_KEYS)
+        keys = _EE_KEYS[:3] if self.config.control_dofs == 3 else list(_EE_KEYS)
         if self.config.gripper_enabled:
             keys.append(_GRIPPER_KEY)
         return dict.fromkeys(keys, float)
 
     @property
     def observation_features(self) -> dict:
-        # Deliberately NOT reduced in 3-DOF mode. Joint positions are always
-        # recorded so IK branch flips stay detectable after the fact and a
-        # joint-space retrain remains possible without re-collecting data.
+        """Complete and INDEPENDENT OF CONFIG -- an observation is what the
+        robot *is*, not what you happen to be commanding.
+
+        So joints, the full 6-DOF pose and the gripper are recorded even when
+        control_dofs=3 pins the orientation or gripper_enabled=False pins the
+        gripper. Recording is one-way and lossy; keeping every channel is what
+        preserves the ability to detect IK branch flips after the fact and to
+        retrain in joint space without collecting new data.
+
+        A pinned channel is near-constant, so its normalisation statistics are
+        degenerate. That is a *training-time* concern -- drop the feature when
+        building the policy input. Solving it by not recording would trade a
+        one-line filter for permanently missing data.
+        """
         features: dict[str, Any] = {f"{name}.pos": float for name in JOINT_NAMES}
         features |= dict.fromkeys(_EE_KEYS, float)
-        if self.config.gripper_enabled:
-            features[_GRIPPER_KEY] = float
+        features[_GRIPPER_KEY] = float
         for name, camera in self.cameras.items():
             features[name] = (camera.height, camera.width, 3)
         return features
@@ -111,17 +129,16 @@ class WXAICartesian(Robot):
             ],
         )
 
-        self._goto_home()
-        self._assert_home_inside_workspace()
+        self._establish_reference_poses()
 
         for camera in self.cameras.values():
             camera.connect()
 
         logger.info(
-            "%s connected: action space %s (dof=%d, gripper_enabled=%s)",
+            "%s connected: action space %s (control_dofs=%d, gripper_enabled=%s)",
             self.name,
             list(self.action_features),
-            self.config.dof,
+            self.config.control_dofs,
             self.config.gripper_enabled,
         )
 
@@ -144,7 +161,7 @@ class WXAICartesian(Robot):
         if not self._is_connected:
             return
         try:
-            self._goto_home()
+            self._goto_zero()
             self.driver.set_all_modes(trossen_arm.Mode.idle)
         finally:
             self.driver.cleanup()
@@ -184,10 +201,11 @@ class WXAICartesian(Robot):
             raise ValueError(f"action is missing {sorted(missing)}")
 
         translation = [float(action[k]) for k in _EE_KEYS[:3]]
-        if self.config.dof == 6:
+        if self.config.control_dofs == 6:
             rotation = [float(action[k]) for k in _EE_KEYS[3:]]
         else:
-            rotation = list(self.config.fixed_orientation_rotvec)
+            # 3-DOF: orientation is pinned to the home pose's orientation.
+            rotation = list(self._home_pose[3:])
         goal = np.array([*translation, *rotation], dtype=float)
 
         # Before anything reaches the driver. Clamping is NOT a NaN guard:
@@ -196,9 +214,8 @@ class WXAICartesian(Robot):
         if self.config.gripper_enabled:
             ensure_finite(_GRIPPER_KEY, [action[_GRIPPER_KEY]])
 
-        goal = clamp_workspace(
-            goal, self.config.safety.workspace_min_m, self.config.safety.workspace_max_m
-        )
+        # Bounds were resolved to absolute base-frame values at connect().
+        goal = clamp_workspace(goal, self._box_lo, self._box_hi)
 
         current = self._current_cartesian()
         # Timing comes from the FINAL goal: computing it from the unclamped
@@ -242,23 +259,61 @@ class WXAICartesian(Robot):
             return np.asarray(self.driver.get_cartesian_positions(), dtype=float)
         return self._last_cartesian
 
-    def _goto_home(self) -> None:
+    def _goto_zero(self) -> None:
+        """Joint-space move to the fixed reference configuration."""
         self.driver.set_all_positions(
-            self.config.home_joints,
-            goal_time=self.config.home_goal_time_s,
+            list(ZERO_JOINTS),
+            goal_time=self.config.zero_goal_time_s,
             blocking=True,
         )
 
-    def _assert_home_inside_workspace(self) -> None:
-        if self.config.safety.workspace_min_m is None:
-            return
-        pose = np.asarray(self.driver.get_cartesian_positions(), dtype=float)
-        clamped = clamp_workspace(
-            pose, self.config.safety.workspace_min_m, self.config.safety.workspace_max_m
+    def _establish_reference_poses(self) -> None:
+        """Go to zero, learn where that is, then go to home.
+
+        Zero first, always: it is a joint-space move, so it needs no IK and
+        reaches a known configuration from anywhere -- including a pose whose
+        IK branch differs from home's. Driving straight to home from an
+        arbitrary startup pose is the case that produces a surprising
+        reconfiguration sweep.
+        """
+        self._goto_zero()
+
+        # Ask the arm rather than reimplementing forward kinematics, so this
+        # tracks the configured end effector (t_flange_tool) for free.
+        self._zero_pose = np.asarray(self.driver.get_cartesian_positions(), dtype=float)
+        self._home_pose = compose_cartesian(self._zero_pose, self.config.home_offset)
+
+        safety = self.config.safety
+        if safety.workspace_min_m is not None:
+            # Offsets from the zero tool POSITION, with base-frame axes.
+            self._box_lo = self._zero_pose[:3] + np.asarray(safety.workspace_min_m, float)
+            self._box_hi = self._zero_pose[:3] + np.asarray(safety.workspace_max_m, float)
+            if np.any(self._home_pose[:3] < self._box_lo) or np.any(
+                self._home_pose[:3] > self._box_hi
+            ):
+                raise ValueError(
+                    f"home pose {self._home_pose[:3].tolist()} lies outside the "
+                    f"workspace box [{self._box_lo.tolist()}, {self._box_hi.tolist()}]. "
+                    f"Widen safety.workspace_*_m or change home_offset."
+                )
+
+        logger.info(
+            "zero pose %s -> home pose %s (offset %s)",
+            np.round(self._zero_pose, 4).tolist(),
+            np.round(self._home_pose, 4).tolist(),
+            list(self.config.home_offset),
         )
-        if not np.allclose(pose[:3], clamped[:3]):
-            raise ValueError(
-                f"home_joints puts the tool at {pose[:3].tolist()}, outside the "
-                f"workspace box [{self.config.safety.workspace_min_m}, "
-                f"{self.config.safety.workspace_max_m}]. Widen the box or move home."
-            )
+
+        seconds = goal_time_for(
+            self._zero_pose,
+            self._home_pose,
+            max_ee_linear_speed_m_s=self.config.safety.max_ee_linear_speed_m_s,
+            max_ee_angular_speed_rad_s=self.config.safety.max_ee_angular_speed_rad_s,
+            min_time_s=self.config.home_goal_time_s,
+        )
+        self.driver.set_cartesian_positions(
+            self._home_pose.tolist(),
+            _INTERPOLATION[self.config.interpolation_space],
+            goal_time=seconds,
+            blocking=True,
+        )
