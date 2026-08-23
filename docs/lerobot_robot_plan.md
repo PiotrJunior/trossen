@@ -413,8 +413,18 @@ The controller has no concept of a workspace box, so this is **purely
 software** -- it lives in `send_action()` and protects nothing if the arm is
 moved by any other path (Free Drive, another process, a direct driver call).
 
-**Shape.** Axis-aligned, robot base frame, metres, applied to the **tool
-origin only**. `None` on either bound disables it.
+**Shape.** Axis-aligned, **absolute robot base frame**, metres, applied to the
+**tool origin only**. `None` on either bound disables it.
+
+Absolute rather than relative to the zero pose, for two reasons: a box guards
+a physical table or wall, which are fixed in the world, so the bound belongs
+in the frame bolted to the world; and it is then invariant to end-effector
+changes, whereas a zero-relative box would silently move whenever
+`t_flange_tool` did. Since the bounds need nothing from the arm, they resolve
+at construction rather than at connect.
+
+For orientation when choosing values: at `ZERO_JOINTS` the tool sits at about
+`[0.518, 0.0, 0.428]` m, with base +z up, +x forward, +y left.
 
 **Clamp, do not reject.** Clamping the target keeps teleop usable -- the arm
 slides along the invisible wall and stays responsive. Raising instead would
@@ -445,8 +455,13 @@ overspeed the tail of it.
   unreachable at that orientation; the box does not imply reachability.
 - The tool frame includes `t_flange_tool`, so the box is measured to the
   configured tool point, not the flange.
-- `home_joints` may place the tool outside the box. Validate at connect and
-  raise with both poses in the message, rather than clamping the homing move.
+- The **home** pose may fall outside the box. Validate at connect and raise
+  with both poses in the message, rather than clamping the homing move.
+- The **zero** pose may also fall outside it. That one warns rather than
+  raises: the arm has to pass through zero to reach a known configuration.
+  But the moves to and from zero are joint-space and do NOT consult the box,
+  so the tool does leave it during startup and shutdown -- say so plainly
+  rather than implying the box is always in force.
 
 Clamping is per-axis and independent, which is correct for an axis-aligned
 box: `p = min(max(p, workspace_min_m), workspace_max_m)`. (Contrast with the

@@ -82,12 +82,16 @@ class SafetyConfig:
     max_ee_linear_speed_m_s: float = 0.25
     max_ee_angular_speed_rad_s: float = 1.5
 
-    # Axis-aligned box for the TOOL ORIGIN, metres, as offsets from the tool
-    # position at ZERO_JOINTS. Axes stay parallel to the ROBOT BASE frame --
-    # only the origin is translated. That is deliberate: a box is used to keep
-    # the tool off a table or out of a wall, and "below" or "in front" are
-    # base-frame notions. Rotating the box into the zero frame would make
-    # those meaningless.
+    # Axis-aligned box for the TOOL ORIGIN, in ABSOLUTE ROBOT BASE frame
+    # coordinates, metres. Not relative to anything: a box exists to keep the
+    # tool off a physical table or out of a wall, and those are fixed in the
+    # world, so the bound should be fixed in the frame that is bolted to the
+    # world. It is also invariant to end-effector changes -- a zero-relative
+    # box would silently move when t_flange_tool changed, which is the last
+    # thing a table guard should do.
+    #
+    # For orientation: at ZERO_JOINTS the tool sits at roughly
+    # [0.518, 0.0, 0.428] m, and base +z is up, +x forward, +y left.
     #
     # Bounds the tool origin only; the elbow can still swing outside. Not a
     # safety cage. None on either bound disables the check.

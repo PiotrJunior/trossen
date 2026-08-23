@@ -10,15 +10,20 @@ human-facing and relative, the wire format is machine-facing and absolute.**
     an orientation, and composing poses is how you say "this pose, relative
     to that one".
 
-``safety.workspace_*_m``   base-frame AXES, origin at the zero tool position
-    Only the origin is translated; the axes stay parallel to the base frame.
-    A box exists to keep the tool off a table, and "below" is a base-frame
-    notion that rotating into the zero frame would destroy.
+``safety.workspace_*_m``   ROBOT BASE FRAME, absolute
+    A box guards a physical table or wall, which are fixed in the world, so
+    the bound belongs in the frame bolted to the world. Also invariant to
+    end-effector changes, unlike a zero-relative box, which would move
+    whenever t_flange_tool did.
 
 ``action`` / ``observation``   ROBOT BASE FRAME, absolute
     Passed to and read from the driver untransformed --
     ``set_cartesian_positions`` and ``get_cartesian_positions`` are both
     defined as "measured in the base frame".
+
+That leaves ``home_offset`` as the only relative quantity, and even that is
+effectively additive: the tool pose at ``ZERO_JOINTS`` has identity rotation,
+so the composition reduces to ``home_xyz = zero_xyz + offset_xyz``.
 
 So ``ee.z`` is always base-frame z, whatever ``home_offset`` rotates. If home
 is rotated, a 3-DOF action still translates along BASE axes while holding
@@ -89,8 +94,14 @@ class WXAICartesian(Robot):
         # duplicated here -- the arm is asked.
         self._zero_pose: np.ndarray | None = None      # tool pose at ZERO_JOINTS, base frame
         self._home_pose: np.ndarray | None = None      # zero_pose @ home_offset, base frame
-        self._box_lo: np.ndarray | None = None         # absolute, base frame
+
+        # Already absolute base-frame values, so unlike the poses above these
+        # need nothing from the arm and resolve at construction.
+        self._box_lo: np.ndarray | None = None
         self._box_hi: np.ndarray | None = None
+        if config.safety.workspace_min_m is not None:
+            self._box_lo = np.asarray(config.safety.workspace_min_m, dtype=float)
+            self._box_hi = np.asarray(config.safety.workspace_max_m, dtype=float)
 
     # ------------------------------------------------------------------
     # Feature dicts -- computed from config, which is what makes the
@@ -300,6 +311,9 @@ class WXAICartesian(Robot):
             return np.asarray(self.driver.get_cartesian_positions(), dtype=float)
         return self._last_cartesian
 
+    def _outside_box(self, pose: np.ndarray) -> bool:
+        return bool(np.any(pose[:3] < self._box_lo) or np.any(pose[:3] > self._box_hi))
+
     def _goto_zero(self) -> None:
         """Joint-space move to the fixed reference configuration."""
         self.driver.set_all_positions(
@@ -324,18 +338,24 @@ class WXAICartesian(Robot):
         self._zero_pose = np.asarray(self.driver.get_cartesian_positions(), dtype=float)
         self._home_pose = compose_cartesian(self._zero_pose, self.config.home_offset)
 
-        safety = self.config.safety
-        if safety.workspace_min_m is not None:
-            # Offsets from the zero tool POSITION, with base-frame axes.
-            self._box_lo = self._zero_pose[:3] + np.asarray(safety.workspace_min_m, float)
-            self._box_hi = self._zero_pose[:3] + np.asarray(safety.workspace_max_m, float)
-            if np.any(self._home_pose[:3] < self._box_lo) or np.any(
-                self._home_pose[:3] > self._box_hi
-            ):
+        if self._box_lo is not None:
+            if self._outside_box(self._home_pose):
                 raise ValueError(
                     f"home pose {self._home_pose[:3].tolist()} lies outside the "
                     f"workspace box [{self._box_lo.tolist()}, {self._box_hi.tolist()}]. "
                     f"Widen safety.workspace_*_m or change home_offset."
+                )
+            if self._outside_box(self._zero_pose):
+                # Not fatal -- the arm has to pass through zero to reach a known
+                # configuration -- but the startup and shutdown moves are
+                # joint-space and do NOT consult the box, so say so plainly.
+                logger.warning(
+                    "zero pose %s lies OUTSIDE the workspace box [%s, %s]. The moves "
+                    "to and from zero on connect/disconnect bypass the box, so the "
+                    "tool will leave it during startup and shutdown.",
+                    self._zero_pose[:3].tolist(),
+                    self._box_lo.tolist(),
+                    self._box_hi.tolist(),
                 )
 
         logger.info(
