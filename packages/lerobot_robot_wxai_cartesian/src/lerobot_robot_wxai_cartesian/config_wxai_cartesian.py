@@ -44,6 +44,17 @@ JOINT_NAMES = [
 # The reference configuration. Deliberately a module constant with no config
 # override: it defines the frame that `home_offset` and the workspace box are
 # expressed in, so it is part of the data format, not a preference.
+#
+# Computed from the published DH parameters, this puts the tool at
+# [0.5178, 0.0, 0.4275] m in the base frame with IDENTITY rotation -- the tool
+# axes come out parallel to the base axes. That is worth knowing: since
+# T_base_home = T_base_zero @ T_zero_home and the zero rotation is I, the
+# composition collapses to plain addition, so home_offset translation behaves
+# as a base-frame offset ("z -0.1" is 10 cm straight down) and the workspace
+# box shares the same axes. That convenience holds only while the zero pose
+# stays unrotated -- one more reason this is a constant.
+#
+# Predicted, not measured: connect() logs the pose actually read back.
 ZERO_JOINTS: tuple[float, ...] = (0.0, math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0, 0.0)
 
 
