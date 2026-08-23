@@ -121,6 +121,11 @@ class WXAICartesianConfig(RobotConfig):
     # 3 DOF is not automatically safer: pinning the orientation means IK must
     # satisfy it at every commanded position, so positions that are reachable
     # on their own can be jointly unreachable with that orientation held.
+    #
+    # NOTE the translation is still along ROBOT BASE axes even in 3-DOF, and
+    # even if home_offset rotates the tool -- "+z" is up in the robot's world,
+    # not along the gripper's approach axis. See the FRAMES note in
+    # wxai_cartesian.py.
     control_dofs: Literal[3, 6] = 6
 
     # Home pose, as [x, y, z, rx, ry, rz] RELATIVE TO the tool pose at

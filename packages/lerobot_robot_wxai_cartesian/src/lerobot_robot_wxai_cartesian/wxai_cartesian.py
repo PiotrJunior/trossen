@@ -1,4 +1,44 @@
-"""WidowX AI arm driven in Cartesian space, as a LeRobot Robot plugin."""
+"""WidowX AI arm driven in Cartesian space, as a LeRobot Robot plugin.
+
+FRAMES
+------
+Three conventions are in play, deliberately. The rule is: **config is
+human-facing and relative, the wire format is machine-facing and absolute.**
+
+``home_offset``            zero frame, full rigid composition
+    ``T_base_home = T_base_zero @ T_zero_home``. Relative because home needs
+    an orientation, and composing poses is how you say "this pose, relative
+    to that one".
+
+``safety.workspace_*_m``   base-frame AXES, origin at the zero tool position
+    Only the origin is translated; the axes stay parallel to the base frame.
+    A box exists to keep the tool off a table, and "below" is a base-frame
+    notion that rotating into the zero frame would destroy.
+
+``action`` / ``observation``   ROBOT BASE FRAME, absolute
+    Passed to and read from the driver untransformed --
+    ``set_cartesian_positions`` and ``get_cartesian_positions`` are both
+    defined as "measured in the base frame".
+
+So ``ee.z`` is always base-frame z, whatever ``home_offset`` rotates. If home
+is rotated, a 3-DOF action still translates along BASE axes while holding
+home's orientation -- "+z" means up in the robot's world, not along the
+gripper's approach axis. Zero and home affect only where the arm parks at
+startup, where the box sits, and (in 3-DOF) which orientation is pinned.
+
+Two reasons actions are not expressed relative to zero or home:
+
+- Observations arrive from the driver in the base frame. Actions in a
+  different frame would make ``action ~ observation`` sanity checks
+  meaningless and give a policy its input and output in mismatched frames.
+- ``home_offset`` is CONFIGURABLE. Home-relative actions would mean changing
+  one config value silently reinterprets every previously recorded dataset --
+  the same argument that forces ZERO_JOINTS to be a constant.
+
+A zero-frame action space would be coherent (zero is fixed) and would read
+more naturally, at the cost of a transform each way per tick and recorded
+numbers that no longer match what the driver reports.
+"""
 
 from __future__ import annotations
 
@@ -200,6 +240,7 @@ class WXAICartesian(Robot):
         if missing:
             raise ValueError(f"action is missing {sorted(missing)}")
 
+        # Base frame, absolute -- see the FRAMES note at the top of this module.
         translation = [float(action[k]) for k in _EE_KEYS[:3]]
         if self.config.control_dofs == 6:
             rotation = [float(action[k]) for k in _EE_KEYS[3:]]
