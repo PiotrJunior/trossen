@@ -270,10 +270,9 @@ def main() -> None:
                     else RobotMode.idle
                 )
 
-                # Sent every tick regardless of Sync/state -- this is also
-                # the connection watchdog's heartbeat now (see
-                # IPhoneLeaderServer.send_robot_state), so it can't be
-                # skipped just because there's nothing to teleop this frame.
+                # Sent every tick regardless of Sync/state so the phone's
+                # status display stays current. Optional -- the phone runs
+                # fine without it (see IPhoneLeaderServer.send_robot_state).
                 try:
                     current_cartesian = np.array(driver.get_cartesian_positions())
                     position, orientation = robot_relative_pose(home, current_cartesian)
@@ -291,6 +290,13 @@ def main() -> None:
                     continue
 
                 if state is None:
+                    # No fresh frame: the phone is gone, or its frames stopped
+                    # arriving while the socket still looks up. Drop the
+                    # engagement for the same reason a driver fault does --
+                    # resuming must re-anchor on where the arm actually is, not
+                    # command it toward a target derived from a sync_origin /
+                    # leader_origin pair captured before the gap.
+                    syncing = False
                     time.sleep(LOOP_PERIOD_S)
                     continue
 

@@ -126,9 +126,6 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private var lastSendFPSTime: TimeInterval = CACurrentMediaTime()
 
     private var reportedProtocolMismatch = false
-    private var lastMessageTime: TimeInterval = 0
-    private var heartbeatWatchdogTimer: DispatchSourceTimer?
-    private let heartbeatTimeout: TimeInterval = 2.0
 
     init(target: ServerTarget?, onConnectionChange: (@Sendable (Bool) -> Void)? = nil) {
         self.currentTarget = target
@@ -193,6 +190,18 @@ final class WebSocketMotionClient: @unchecked Sendable {
         // immediately rather than coalescing.
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
+        // Detect a host that vanished without closing the socket -- a Wi-Fi
+        // drop or a sleeping laptop, where no FIN ever arrives and the
+        // connection would otherwise sit "ready" forever. Clean exits and
+        // crashes both close the socket and are seen immediately without this.
+        //
+        // This replaces the old application-level heartbeat, which counted any
+        // decoded robot-state frame as proof of life. That coupling made
+        // liveness depend on telemetry the host is not required to send.
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 2
+        tcpOptions.keepaliveInterval = 1
+        tcpOptions.keepaliveCount = 2
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
 
@@ -218,7 +227,6 @@ final class WebSocketMotionClient: @unchecked Sendable {
                 switch state {
                 case .ready:
                     self.onConnectionChange?(true)
-                    self._startHeartbeatWatchdog(conn)
                     self._receiveLoop(conn)
                 case .failed, .cancelled:
                     self._handleDisconnect(conn)
@@ -233,7 +241,6 @@ final class WebSocketMotionClient: @unchecked Sendable {
 
     private func _handleDisconnect(_ conn: NWConnection) {
         guard connection === conn else { return }
-        _stopHeartbeatWatchdog()
         connection = nil
         onConnectionChange?(false)
         _scheduleReconnect()
@@ -259,7 +266,6 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private func _stop(then completion: (() -> Void)? = nil) {
         isRunning = false
         _cancelReconnectTimer()
-        _stopHeartbeatWatchdog()
 
         guard let conn = connection else {
             completion?()
@@ -305,12 +311,10 @@ final class WebSocketMotionClient: @unchecked Sendable {
     }
 
     private func _handleMessage(_ data: Data) {
-        lastMessageTime = CACurrentMediaTime()
-        // The server sends only one message shape now: the robot-state
-        // array (see RobotState / ROBOT_STATE_PROTOCOL_VERSION in
-        // iphone_leader_server.py). It doubles as the heartbeat, so any
-        // successfully-decoded frame -- not a distinct message type -- is
-        // what resets the watchdog above.
+        // The server sends only one message shape: the robot-state array
+        // (see RobotState / ROBOT_STATE_PROTOCOL_VERSION in
+        // iphone_leader_server.py). Receiving none of them is a supported
+        // configuration -- liveness is the transport's job, not this method's.
         guard let vals = try? MessagePackDecoder().decode([Double].self, from: data),
               vals.count >= robotStateFieldCount else { return }
 
@@ -341,34 +345,6 @@ final class WebSocketMotionClient: @unchecked Sendable {
             pose: pose, gripperPosition: Float(vals[8]), mode: mode,
             streamingEnabled: streaming, timestamp: vals[11]
         ))
-    }
-
-    // MARK: - Heartbeat watchdog
-
-    private func _startHeartbeatWatchdog(_ conn: NWConnection) {
-        _stopHeartbeatWatchdog()
-        lastMessageTime = CACurrentMediaTime()
-
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + heartbeatTimeout, repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            guard let self, self.connection === conn else { return }
-            let elapsed = CACurrentMediaTime() - self.lastMessageTime
-            if elapsed > self.heartbeatTimeout {
-                self._stopHeartbeatWatchdog()
-                conn.cancel()
-                self.connection = nil
-                self.onConnectionChange?(false)
-                self._scheduleReconnect()
-            }
-        }
-        timer.resume()
-        heartbeatWatchdogTimer = timer
-    }
-
-    private func _stopHeartbeatWatchdog() {
-        heartbeatWatchdogTimer?.cancel()
-        heartbeatWatchdogTimer = nil
     }
 
     private func _send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonFreeDrive: Bool, buttonSuccess: Bool, buttonFail: Bool, srcTimestamp: Double) {

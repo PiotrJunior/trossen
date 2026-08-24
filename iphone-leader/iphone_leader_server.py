@@ -118,6 +118,17 @@ def _service_display_name() -> str:
     return name
 
 
+#: A pose/button frame older than this is treated as no frame at all.
+#: Guards the half-open case: if the phone's frames stop arriving while TCP
+#: still believes the connection is up, `get_state` would otherwise keep
+#: handing out the last frame forever, with `sync` latched true. The arm holds
+#: rather than runs away -- a frozen state produces a frozen target -- but the
+#: operator has lost control with nothing saying so, and on resumption the
+#: stale engagement anchor produces a jump. At 60 Hz from the phone this is
+#: ~12 missed frames.
+STALE_AFTER_S = 0.2
+
+
 @dataclasses.dataclass(frozen=True)
 class LeaderState:
     """One decoded pose + button frame from the iPhone leader."""
@@ -151,11 +162,13 @@ class RobotMode(enum.IntEnum):
 @dataclasses.dataclass(frozen=True)
 class RobotState:
     """One outbound frame describing the robot's current state, sent to the
-    phone for its status display. Also replaces the old heartbeat: the phone
-    treats receipt of any message as proof the connection is alive, so this
-    must be sent regularly (e.g. every control loop tick) regardless of
-    whether Sync is engaged -- including with mode=initializing before the
-    arm driver is even connected."""
+    phone for its status display.
+
+    Entirely optional. A host that never sends these is supported: the phone
+    streams pose frames normally without them and shows "no data" where the
+    robot status would go. Nothing on the phone's control path reads them, and
+    liveness is handled by the transport (TCP keepalive phone-side, WebSocket
+    ping here), so there is no rate this must be sent at."""
 
     position: tuple[float, float, float]
     orientation: tuple[float, float, float, float]
@@ -211,11 +224,19 @@ class IPhoneLeaderServer:
         self._thread = None
         self._loop = None
 
-    def get_state(self) -> LeaderState | None:
-        """Most recently received pose/button frame, or None if the phone
-        hasn't sent one yet (e.g. not connected, or Sync not engaged)."""
+    def get_state(self, max_age_s: float | None = STALE_AFTER_S) -> LeaderState | None:
+        """Most recently received pose/button frame, or None if there isn't a
+        fresh one -- the phone hasn't connected, has disconnected, or its
+        frames have stopped arriving.
+
+        Callers driving an arm should not pass `max_age_s=None`; see
+        STALE_AFTER_S for why a stale frame is more dangerous than no frame.
+        """
         with self._state_lock:
-            return self._state
+            state = self._state
+        if state is None or max_age_s is None:
+            return state
+        return state if (time.monotonic() - state.recv_timestamp) <= max_age_s else None
 
     @property
     def is_connected(self) -> bool:
@@ -225,11 +246,9 @@ class IPhoneLeaderServer:
         return self._connected.wait(timeout=timeout)
 
     def send_robot_state(self, state: RobotState) -> None:
-        """Push one robot-state frame to the connected phone. No-ops if
-        nothing's connected. This doubles as the connection watchdog's
-        heartbeat (the phone's watchdog treats a gap longer than 2s as a
-        dead connection) -- call it on every control loop tick, not just
-        while actively teleoperating."""
+        """Push one robot-state frame to the connected phone, for its status
+        display. No-ops if nothing's connected, and skipping it entirely is a
+        supported way to run -- see RobotState."""
         loop, ws = self._loop, self._ws
         if loop is None or ws is None:
             return
@@ -265,7 +284,16 @@ class IPhoneLeaderServer:
 
     async def _serve(self) -> None:
         assert self._stop_event is not None
-        async with websockets.serve(self._handle_client, self._host, self._port):
+        # WebSocket ping/pong is what notices a phone that vanished without
+        # closing the socket. It's connection hygiene, not the safety
+        # mechanism -- that's the freshness check in `get_state`, which acts an
+        # order of magnitude sooner -- so keep it slack enough not to drop a
+        # working link on a congested LAN. The phone answers automatically
+        # (NWProtocolWebSocket.Options.autoReplyPing).
+        async with websockets.serve(
+            self._handle_client, self._host, self._port,
+            ping_interval=5, ping_timeout=5,
+        ):
             logger.info("IPhoneLeaderServer listening on %s:%d", self._host, self._port)
             self._ready.set()
             await self._stop_event.wait()
