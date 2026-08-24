@@ -653,6 +653,48 @@ private struct ToolSlider: View {
 
 // MARK: - AR Stream Manager
 
+/// Per-axis gain applied to the phone's motion before it goes on the wire.
+/// `unified` scales all three axes by `uniform`; otherwise each axis takes its
+/// own factor.
+///
+/// The stored factors are named for the *output* (ROS) axes, while the vectors
+/// they scale are still in the ARKit robot-home basis -- hence the rotation in
+/// `apply`. arkitToROSPose maps ARKit (+Y, ±X, ±Z) -> (Z, Y, X), so ROS X is
+/// ARKit z, ROS Y is ARKit x, ROS Z is ARKit y.
+nonisolated struct AxisScale: Sendable {
+    let unified: Bool
+    let uniform: Float
+    let x, y, z: Float
+
+    func apply(_ v: SIMD3<Float>) -> SIMD3<Float> {
+        if unified { return v * uniform }
+        return SIMD3<Float>(v.x * y, v.y * z, v.z * x)
+    }
+}
+
+/// Everything one ARKit frame needs to carry off the main actor. Captured as a
+/// unit so the detached send task has no way to reach back for live state --
+/// previously thirteen separate `captured*` locals, which is thirteen chances
+/// to add a fourteenth read that isn't captured at all.
+nonisolated private struct FrameSnapshot: Sendable {
+    let transform: simd_float4x4
+    /// ARKit capture time of this frame (iOS monotonic boot clock). Forwarded
+    /// to ROS so source cadence can be compared against wire-arrival cadence.
+    let frameTimestamp: TimeInterval
+    let sync: Bool
+    let toolValue: Float
+    let recording: Bool
+    let discard: Bool
+    let freeDrive: Bool
+    let success: Bool
+    let fail: Bool
+    let robotHome: simd_float4x4?
+    let leaderHome: simd_float4x4?
+    let translation: AxisScale
+    let rotation: AxisScale
+}
+
+
 final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var arFps: Double = 0
     @Published var sendFps: Double = 0
@@ -679,6 +721,17 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
+    /// The scale settings as the send path wants them. The individual
+    /// @Published properties stay because SettingsPage binds to each one.
+    var translationAxisScale: AxisScale {
+        AxisScale(unified: translationUnified, uniform: translationScale,
+                  x: translationScaleX, y: translationScaleY, z: translationScaleZ)
+    }
+    var rotationAxisScale: AxisScale {
+        AxisScale(unified: rotationUnified, uniform: rotationScale,
+                  x: rotationScaleX, y: rotationScaleY, z: rotationScaleZ)
+    }
+
     /// Sets the robot-home anchor: the phone pose whose basis the sent
     /// motion is expressed in.
     func setRobotHome(_ transform: simd_float4x4) {
@@ -910,41 +963,29 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         }
 
         // Capture main-actor-isolated state before hopping off
-        let capturedTransform = currentTransform
-        // ARKit capture time of this frame (iOS monotonic boot clock). Forwarded
-        // to ROS so source cadence can be compared against wire-arrival cadence.
-        let capturedFrameTimestamp = frame.timestamp
-        let capturedSync = buttonSync
-        let capturedToolValue = toolValue
-        let capturedRecording = buttonRecording
-        let capturedDiscard = buttonDiscard
-        if capturedDiscard {
-            buttonDiscard = false  // momentary: clear after capture
+        let snapshot = FrameSnapshot(
+            transform: currentTransform,
+            frameTimestamp: frame.timestamp,
+            sync: buttonSync,
+            toolValue: toolValue,
+            recording: buttonRecording,
+            discard: buttonDiscard,
+            freeDrive: buttonFreeDrive,
+            success: buttonSuccess,
+            fail: buttonFail,
+            robotHome: robotHomeCalib,
+            leaderHome: leaderHomeCalib,
+            translation: translationAxisScale,
+            rotation: rotationAxisScale
+        )
+        // Momentary buttons: cleared once captured, so each press is reported
+        // on exactly one frame.
+        for pressed in [snapshot.discard, snapshot.success, snapshot.fail] where pressed {
             DispatchQueue.main.async { self.onRecordingEnded?() }
         }
-        let capturedFreeDrive = buttonFreeDrive
-        let capturedSuccess = buttonSuccess
-        if capturedSuccess {
-            buttonSuccess = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onRecordingEnded?() }
-        }
-        let capturedFail = buttonFail
-        if capturedFail {
-            buttonFail = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onRecordingEnded?() }
-        }
-        let capturedRobotHome = robotHomeCalib
-        let capturedLeaderHome = leaderHomeCalib
-        let capturedTranslationUnified = translationUnified
-        let capturedTranslationScale = translationScale
-        let capturedTranslationScaleX = translationScaleX
-        let capturedTranslationScaleY = translationScaleY
-        let capturedTranslationScaleZ = translationScaleZ
-        let capturedRotationUnified = rotationUnified
-        let capturedRotationScale = rotationScale
-        let capturedRotationScaleX = rotationScaleX
-        let capturedRotationScaleY = rotationScaleY
-        let capturedRotationScaleZ = rotationScaleZ
+        buttonDiscard = false
+        buttonSuccess = false
+        buttonFail = false
         let client = wsClient!
 
         Task.detached {
@@ -953,42 +994,22 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             // level already, but never compute a position target while Free
             // Drive is on regardless -- the two are different arm control
             // modes (position vs. external-effort) and must not overlap.
-            if capturedSync, !capturedFreeDrive, let robotHome = capturedRobotHome, let leaderHome = capturedLeaderHome {
-                let dp = capturedTransform.columns.3 - leaderHome.columns.3
+            if snapshot.sync, !snapshot.freeDrive,
+               let robotHome = snapshot.robotHome, let leaderHome = snapshot.leaderHome {
+                let dp = snapshot.transform.columns.3 - leaderHome.columns.3
                 func rot(_ m: simd_float4x4) -> simd_float3x3 {
                     simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
                                   SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
                                   SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
                 }
-                let dR = rot(capturedTransform) * rot(leaderHome).inverse
+                let dR = rot(snapshot.transform) * rot(leaderHome).inverse
                 let R_rh = rot(robotHome)
                 let R_rel = R_rh.inverse * dR * R_rh
                 let p_rel = R_rh.inverse * SIMD3<Float>(dp.x, dp.y, dp.z)
-                // Components are in the robot-home ARKit basis. arkitToROSPose maps
-                // ARKit (+Y, ±X, ±Z) -> output (Z, Y, X), so ROS X ↔ ARKit z,
-                // ROS Y ↔ ARKit x, ROS Z ↔ ARKit y.
-                let sp: SIMD3<Float>
-                if capturedTranslationUnified {
-                    sp = p_rel * capturedTranslationScale
-                } else {
-                    sp = SIMD3<Float>(
-                        p_rel.x * capturedTranslationScaleY,
-                        p_rel.y * capturedTranslationScaleZ,
-                        p_rel.z * capturedTranslationScaleX
-                    )
-                }
+
+                let sp = snapshot.translation.apply(p_rel)
                 let q = simd_quatf(R_rel)
-                let omega = q.axis * q.angle
-                let scaledOmega: SIMD3<Float>
-                if capturedRotationUnified {
-                    scaledOmega = omega * capturedRotationScale
-                } else {
-                    scaledOmega = SIMD3<Float>(
-                        omega.x * capturedRotationScaleY,
-                        omega.y * capturedRotationScaleZ,
-                        omega.z * capturedRotationScaleX
-                    )
-                }
+                let scaledOmega = snapshot.rotation.apply(q.axis * q.angle)
                 let mag = simd_length(scaledOmega)
                 let scaledQ: simd_quatf = (mag < 1e-6)
                     ? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -1006,10 +1027,10 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             }
 
             client.send(pose: sentPose,
-                        buttonSync: capturedSync, toolValue: capturedToolValue,
-                        buttonRecording: capturedRecording, buttonDiscard: capturedDiscard,
-                        buttonFreeDrive: capturedFreeDrive, buttonSuccess: capturedSuccess,
-                        buttonFail: capturedFail, srcTimestamp: capturedFrameTimestamp)
+                        buttonSync: snapshot.sync, toolValue: snapshot.toolValue,
+                        buttonRecording: snapshot.recording, buttonDiscard: snapshot.discard,
+                        buttonFreeDrive: snapshot.freeDrive, buttonSuccess: snapshot.success,
+                        buttonFail: snapshot.fail, srcTimestamp: snapshot.frameTimestamp)
         }
     }
 
