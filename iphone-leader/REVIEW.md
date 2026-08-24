@@ -121,15 +121,15 @@ iOS simulator; that is all that has been checked.
 
 Ordered by how likely it is to be the thing that misbehaves:
 
-1. **`22c252a` — motion protocol v5.** The algebra says end-to-end behaviour is
+1. **`5ba2f86` — motion protocol v5.** The algebra says end-to-end behaviour is
    unchanged (`inv(identity) @ target == target`), but this is the commit that
    changes what goes on the wire. Revert this first if resync jumps.
-2. **`ae58e33` — staleness guard.** If 200ms is too tight for the actual
+2. **`8ca864d` — staleness guard.** If 200ms is too tight for the actual
    phone-to-host frame cadence, Sync will drop out during normal operation.
    Watch for engagements ending on their own.
-3. **`ae58e33` — TCP keepalive.** 2s idle / 1s interval / 2 probes is
+3. **`8ca864d` — TCP keepalive.** 2s idle / 1s interval / 2 probes is
    aggressive; a congested LAN could produce spurious reconnects.
-4. **`7f47b48` — momentary button clearing.** Rewritten from three
+4. **`9e380bc` — momentary button clearing.** Rewritten from three
    `if pressed { clear }` blocks to an unconditional clear after capture.
    Equivalent on the same actor, but Discard/Success/Fail should be confirmed
    to still fire exactly once per press.
