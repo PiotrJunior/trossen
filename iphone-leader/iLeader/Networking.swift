@@ -33,6 +33,11 @@ struct Pose: Sendable {
 /// ROBOT_STATE_PROTOCOL_VERSION in iphone_leader_server.py.
 private let robotStateProtocolVersion = 1
 
+/// Fields this app reads out of the robot-state array. Frames are accepted
+/// when they carry at least this many, not exactly this many, so a host that
+/// appends fields within the same version stays compatible with older builds.
+private let robotStateFieldCount = 12
+
 /// Mirrors RobotMode in iphone_leader_server.py.
 enum RobotMode: Int, Sendable {
     case initializing = 0
@@ -100,6 +105,10 @@ func arkitToROSPose(_ m: simd_float4x4) -> Pose {
 final class WebSocketMotionClient: @unchecked Sendable {
     private let onConnectionChange: (@Sendable (Bool) -> Void)?
     var onStreamingCommand: (@Sendable (Bool) -> Void)?
+    /// Fires once per connection when the host's robot-state frames carry a
+    /// version this build can't read. Without it the mismatch is invisible:
+    /// the link stays up and telemetry just silently stops decoding.
+    var onProtocolMismatch: (@Sendable (Int) -> Void)?
     var onFPSUpdate: (@Sendable (Double) -> Void)?
     var onRobotStateUpdate: (@Sendable (RobotState) -> Void)?
 
@@ -115,6 +124,7 @@ final class WebSocketMotionClient: @unchecked Sendable {
     private var sendFrameCount = 0
     private var lastSendFPSTime: TimeInterval = CACurrentMediaTime()
 
+    private var reportedProtocolMismatch = false
     private var lastMessageTime: TimeInterval = 0
     private var heartbeatWatchdogTimer: DispatchSourceTimer?
     private let heartbeatTimeout: TimeInterval = 2.0
@@ -173,6 +183,7 @@ final class WebSocketMotionClient: @unchecked Sendable {
         guard isRunning else { return }
         guard let target = currentTarget else { return }
         _cancelReconnectTimer()
+        reportedProtocolMismatch = false
 
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
@@ -300,7 +311,22 @@ final class WebSocketMotionClient: @unchecked Sendable {
         // successfully-decoded frame -- not a distinct message type -- is
         // what resets the watchdog above.
         guard let vals = try? MessagePackDecoder().decode([Double].self, from: data),
-              vals.count == 12, Int(vals[0]) == robotStateProtocolVersion else { return }
+              vals.count >= robotStateFieldCount else { return }
+
+        let version = Int(vals[0])
+        guard version == robotStateProtocolVersion else {
+            // Report once per connection rather than per frame -- at the
+            // control loop rate this would otherwise flood both logs.
+            if !reportedProtocolMismatch {
+                reportedProtocolMismatch = true
+                _sendDiagnostics(
+                    DiagLevel.error.prefix
+                    + "robot-state protocol v\(version); this build reads v\(robotStateProtocolVersion). Telemetry ignored."
+                )
+                onProtocolMismatch?(version)
+            }
+            return
+        }
 
         let streaming = vals[10] != 0
         if !streaming {
