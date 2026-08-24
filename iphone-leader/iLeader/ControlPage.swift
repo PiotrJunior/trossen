@@ -66,7 +66,7 @@ private func robotStateDebugText(_ state: RobotState?, mismatch: Int?) -> String
 /// value, the backgrounding reset and the wire value in `sendZeroState` must
 /// all agree, or backgrounding leaves the slider and the wire disagreeing and
 /// the gripper moves on resume with no user input.
-private let toolDefault: Float = 0.2
+nonisolated private let toolDefault: Float = 0.2
 
 /// Meters; must match GRIPPER_CLOSED_M / GRIPPER_OPEN_M in teleop_control.py,
 /// which is what actually reports RobotState.gripperPosition.
@@ -668,6 +668,14 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     /// read. Display only -- it must never gate streaming, or a telemetry
     /// version bump would silently stop the arm from being driven.
     @Published var robotStateProtocolMismatch: Int? = nil
+
+    /// How long a robot-state frame stays on screen after it stops being
+    /// refreshed. Telemetry is optional, so "the host stopped sending" and
+    /// "the host never sends any" should read identically -- showing a pose
+    /// that stopped being true a while ago is worse than showing nothing.
+    private static let robotStateStaleAfterS: TimeInterval = 1.0
+    private var lastRobotStateAt: TimeInterval = 0
+    private var robotStateStaleTimer: Timer?
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
@@ -767,7 +775,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     /// one frame and cleared, so the UI can drop out of its transitional state.
     var onRecordingEnded: (() -> Void)?
     var currentTransform: simd_float4x4 = matrix_identity_float4x4
-    var serverStreamingEnabled = false
 
     private let session = ARSession()
     private var wsClient: WebSocketMotionClient!
@@ -792,26 +799,33 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         wsClient = WebSocketMotionClient(target: wsTarget) { [weak self] connected in
             DispatchQueue.main.async {
                 self?.clientConnected = connected
-                // Cleared on every transition so a mismatch reported against
+                // Both cleared on every transition so state reported against
                 // one host doesn't linger after switching to another.
                 self?.robotStateProtocolMismatch = nil
-            }
-        }
-        wsClient.onStreamingCommand = { [weak self] enabled in
-            DispatchQueue.main.async {
-                self?.serverStreamingEnabled = enabled
+                self?.lastRobotState = nil
             }
         }
         wsClient.onFPSUpdate = { [weak self] fps in
             DispatchQueue.main.async { self?.sendFps = fps }
         }
         wsClient.onRobotStateUpdate = { [weak self] state in
-            DispatchQueue.main.async { self?.lastRobotState = state }
+            DispatchQueue.main.async {
+                self?.lastRobotState = state
+                self?.lastRobotStateAt = CACurrentMediaTime()
+            }
         }
         wsClient.onProtocolMismatch = { [weak self] version in
             DispatchQueue.main.async { self?.robotStateProtocolMismatch = version }
         }
         wsClient.start()
+        robotStateStaleTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.lastRobotState != nil else { return }
+                if CACurrentMediaTime() - self.lastRobotStateAt > Self.robotStateStaleAfterS {
+                    self.lastRobotState = nil
+                }
+            }
+        }
         session.delegate = self
         if let url = Bundle.main.url(forResource: "short_double_low", withExtension: "m4a") {
             AudioServicesCreateSystemSoundID(url as CFURL, &trackingAlertSoundID)
@@ -819,6 +833,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     deinit {
+        robotStateStaleTimer?.invalidate()
         if trackingAlertSoundID != 0 {
             AudioServicesDisposeSystemSoundID(trackingAlertSoundID)
         }
@@ -949,12 +964,9 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         let capturedRotationScaleX = rotationScaleX
         let capturedRotationScaleY = rotationScaleY
         let capturedRotationScaleZ = rotationScaleZ
-        let capturedStreamingEnabled = serverStreamingEnabled
         let client = wsClient!
 
         Task.detached {
-            guard capturedStreamingEnabled else { return }
-
             let poseToSendMatrix: simd_float4x4?
             // Defensive: Free Drive and Sync are mutually exclusive at the UI
             // level already, but never compute a position target while Free

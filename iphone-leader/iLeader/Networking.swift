@@ -58,9 +58,11 @@ enum RobotMode: Int, Sendable {
 }
 
 /// One inbound frame describing the robot's actual current state, decoded
-/// from the server's robot-state array. Also serves as the connection
-/// watchdog's heartbeat now (see `_handleMessage`) -- there's no longer a
-/// separate bare heartbeat message.
+/// from the server's robot-state array.
+///
+/// Entirely optional: a host that never sends these is a supported
+/// configuration, and the app must stream pose frames normally without them.
+/// Nothing on the control path may read this type -- it is display only.
 struct RobotState: Sendable {
     let pose: Pose
     let gripperPosition: Float
@@ -104,7 +106,6 @@ func arkitToROSPose(_ m: simd_float4x4) -> Pose {
 /// before the server is up.
 final class WebSocketMotionClient: @unchecked Sendable {
     private let onConnectionChange: (@Sendable (Bool) -> Void)?
-    var onStreamingCommand: (@Sendable (Bool) -> Void)?
     /// Fires once per connection when the host's robot-state frames carry a
     /// version this build can't read. Without it the mismatch is invisible:
     /// the link stays up and telemetry just silently stops decoding.
@@ -328,13 +329,10 @@ final class WebSocketMotionClient: @unchecked Sendable {
             return
         }
 
+        // Decoded and carried through for display, but deliberately not acted
+        // on: telemetry is optional enrichment, so nothing on the receive path
+        // may decide whether this app streams. See RobotState.streamingEnabled.
         let streaming = vals[10] != 0
-        if !streaming {
-            sendFrameCount = 0
-            lastSendFPSTime = CACurrentMediaTime()
-            onFPSUpdate?(0)
-        }
-        onStreamingCommand?(streaming)
 
         let pose = Pose(tx: Float(vals[1]), ty: Float(vals[2]), tz: Float(vals[3]),
                          qx: Float(vals[4]), qy: Float(vals[5]), qz: Float(vals[6]), qw: Float(vals[7]))
