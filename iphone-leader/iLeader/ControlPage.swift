@@ -49,7 +49,10 @@ private func sentPoseDebugText(_ pose: Pose?) -> String {
 }
 
 /// Formats the robot's actual reported state, for the on-screen debug row.
-private func robotStateDebugText(_ state: RobotState?) -> String {
+private func robotStateDebugText(_ state: RobotState?, mismatch: Int?) -> String {
+    if let mismatch {
+        return "robot: protocol v\(mismatch) not supported by this build"
+    }
     guard let state else { return "robot: — (no data)" }
     let p = state.pose
     return String(
@@ -57,6 +60,13 @@ private func robotStateDebugText(_ state: RobotState?) -> String {
         state.mode.label, p.tx, p.ty, p.tz, state.gripperPosition
     )
 }
+
+/// Resting value of the Tool slider, in slider units (0 = closed, 1 = open).
+/// Single source of truth: the UI's initial value, the manager's initial
+/// value, the backgrounding reset and the wire value in `sendZeroState` must
+/// all agree, or backgrounding leaves the slider and the wire disagreeing and
+/// the gripper moves on resume with no user input.
+private let toolDefault: Float = 0.2
 
 /// Meters; must match GRIPPER_CLOSED_M / GRIPPER_OPEN_M in teleop_control.py,
 /// which is what actually reports RobotState.gripperPosition.
@@ -95,7 +105,7 @@ struct ControlPage: View {
     @Environment(\.scenePhase) var scenePhase
     @StateObject private var manager = ARStreamManager()
     @State private var buttonSync = false
-    @State private var toolValue: Float = 0.2
+    @State private var toolValue: Float = toolDefault
     private enum RecordingState {
         case idle, recording, succeeding, failing, discarding
 
@@ -171,7 +181,8 @@ struct ControlPage: View {
 
             // Row 1d: Debug - robot's actual reported position and status
             HStack {
-                Text(robotStateDebugText(manager.lastRobotState))
+                Text(robotStateDebugText(manager.lastRobotState,
+                                         mismatch: manager.robotStateProtocolMismatch))
                     .font(.caption2.monospaced())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -294,7 +305,7 @@ struct ControlPage: View {
         .onChange(of: scenePhase) {
             if scenePhase == .background || scenePhase == .inactive {
                 buttonSync = false
-                toolValue = 0.5
+                toolValue = toolDefault
                 recordingState = .idle
                 syncHapticTimer?.invalidate()
                 syncHapticTimer = nil
@@ -653,6 +664,10 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     /// Robot's actual reported state, decoded from the server's robot-state
     /// messages. nil until the first one arrives after connecting.
     @Published var lastRobotState: RobotState? = nil
+    /// Non-nil when the host is sending robot-state frames this build can't
+    /// read. Display only -- it must never gate streaming, or a telemetry
+    /// version bump would silently stop the arm from being driven.
+    @Published var robotStateProtocolMismatch: Int? = nil
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
@@ -739,7 +754,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     var buttonSync = false
-    var toolValue: Float = 0.5
+    var toolValue: Float = toolDefault
     var buttonRecording = false
     var buttonDiscard = false
     /// Gravity-compensation ("Free Drive") toggle. Continuous, not momentary
@@ -777,6 +792,9 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         wsClient = WebSocketMotionClient(target: wsTarget) { [weak self] connected in
             DispatchQueue.main.async {
                 self?.clientConnected = connected
+                // Cleared on every transition so a mismatch reported against
+                // one host doesn't linger after switching to another.
+                self?.robotStateProtocolMismatch = nil
             }
         }
         wsClient.onStreamingCommand = { [weak self] enabled in
@@ -789,6 +807,9 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         }
         wsClient.onRobotStateUpdate = { [weak self] state in
             DispatchQueue.main.async { self?.lastRobotState = state }
+        }
+        wsClient.onProtocolMismatch = { [weak self] version in
+            DispatchQueue.main.async { self?.robotStateProtocolMismatch = version }
         }
         wsClient.start()
         session.delegate = self
@@ -1014,7 +1035,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             // No ARFrame here; CACurrentMediaTime() is the same mach monotonic
             // clock as ARFrame.timestamp, so the source timestamp stays comparable.
             client.send(pose: nil,
-                        buttonSync: false, toolValue: 0.2,
+                        buttonSync: false, toolValue: toolDefault,
                         buttonRecording: false, buttonDiscard: false, buttonFreeDrive: false,
                         buttonSuccess: false, buttonFail: false,
                         srcTimestamp: CACurrentMediaTime())
