@@ -4,11 +4,19 @@ import Network
 import MessagePack
 import QuartzCore
 
+// v5 changed what the pose *means* without changing the array's shape: it is
+// now the phone's scaled motion since this engagement's Sync press, expressed
+// in the robot-home basis, rather than that motion composed onto an offset
+// accumulated across engagements. A consumer that re-anchors on the rising
+// edge of Sync is unaffected (the accumulated base cancelled in its own
+// arithmetic), but one that treats the pose as an absolute command is not --
+// and no length or type check would catch it, hence the bump.
+//
 // v4 added buttonSuccess/buttonFail (episode outcome labels for HIL-SERL-style
 // data collection), extending the wire array from 14 to 16 elements. Also
 // replaced buttonResetEnv (momentary, unused/no consumer) with
 // buttonFreeDrive (continuous gravity-compensation toggle), same array slot.
-private let motionProtocolVersion: Double = 4.0
+private let motionProtocolVersion: Double = 5.0
 
 /// Log level for diagnostics strings relayed to the ROS logs. The prefix is
 /// parsed and stripped by the ROS client.

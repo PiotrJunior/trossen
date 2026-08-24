@@ -679,34 +679,16 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
     @Published var leaderHomeCalib: simd_float4x4? = nil
-    /// Last commanded offset from `robotHomeCalib`. Updated continuously
-    /// while Sync is engaged; holds its last value while Sync is released
-    /// (rather than resetting), so re-engaging Sync continues from wherever
-    /// the robot was actually left instead of snapping back toward
-    /// robotHomeCalib on the first frame of the new engagement.
-    private var accumulatedRobotOffset: simd_float4x4 = matrix_identity_float4x4
-    /// `accumulatedRobotOffset`, frozen for the duration of the current Sync
-    /// engagement. This -- not `accumulatedRobotOffset` directly -- is what
-    /// each frame composes onto. Without freezing it, each frame would
-    /// compose onto the *previous frame's* already-composed result even
-    /// though both frames measure the same still-growing delta since
-    /// `leaderHomeCalib`, compounding it every frame instead of applying it
-    /// once, causing runaway drift over the course of a single hold.
-    private var engagementBaseOffset: simd_float4x4 = matrix_identity_float4x4
-
-    /// Sets the robot-home anchor and resets accumulated state, since an
-    /// offset measured from the old anchor has no meaning against a new one.
+    /// Sets the robot-home anchor: the phone pose whose basis the sent
+    /// motion is expressed in.
     func setRobotHome(_ transform: simd_float4x4) {
         robotHomeCalib = transform
-        accumulatedRobotOffset = matrix_identity_float4x4
-        engagementBaseOffset = matrix_identity_float4x4
     }
 
-    /// Call when Sync is pressed: freezes the leader reference pose and
-    /// snapshots the base this engagement's motion will be composed onto.
+    /// Call when Sync is pressed: freezes the phone pose that this
+    /// engagement's motion is measured from.
     func beginSyncEngagement() {
         leaderHomeCalib = currentTransform
-        engagementBaseOffset = accumulatedRobotOffset
     }
     @Published var translationUnified: Bool = {
         if UserDefaults.standard.object(forKey: "translationUnified") == nil { return true }
@@ -953,7 +935,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         }
         let capturedRobotHome = robotHomeCalib
         let capturedLeaderHome = leaderHomeCalib
-        let capturedEngagementBaseOffset = engagementBaseOffset
         let capturedTranslationUnified = translationUnified
         let capturedTranslationScale = translationScale
         let capturedTranslationScaleX = translationScaleX
@@ -1014,12 +995,7 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
                     : simd_quatf(angle: mag, axis: scaledOmega / mag)
                 var target = simd_float4x4(scaledQ)
                 target.columns.3 = SIMD4(sp.x, sp.y, sp.z, 1)
-                // Compose onto this engagement's frozen base rather than
-                // using `target` directly, so this is relative to wherever
-                // the robot currently is, not always relative to
-                // robotHomeCalib. The base is frozen (not re-read live) so
-                // a single continuous hold doesn't compound itself.
-                poseToSendMatrix = capturedEngagementBaseOffset * target
+                poseToSendMatrix = target
             } else {
                 poseToSendMatrix = nil
             }
@@ -1027,9 +1003,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             let sentPose = poseToSendMatrix.map(arkitToROSPose)
             DispatchQueue.main.async { [weak self] in
                 self?.lastSentPose = sentPose
-                if let poseToSendMatrix {
-                    self?.accumulatedRobotOffset = poseToSendMatrix
-                }
             }
 
             client.send(pose: sentPose,

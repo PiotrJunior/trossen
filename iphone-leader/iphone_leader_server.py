@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 # v4 added success/fail (episode outcome labels for HIL-SERL-style data
 # collection), extending the wire array from 14 to 16 elements.
-MOTION_PROTOCOL_VERSION = 4
+MOTION_PROTOCOL_VERSION = 5
 
 # Versions the outbound (server -> phone) robot-state array independently of
 # MOTION_PROTOCOL_VERSION, which versions the inbound one.
@@ -192,6 +192,7 @@ class IPhoneLeaderServer:
         self._connected = threading.Event()
         self._ws: websockets.ServerConnection | None = None
 
+        self._reported_version_mismatch = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._thread: threading.Thread | None = None
@@ -346,6 +347,7 @@ class IPhoneLeaderServer:
     async def _handle_client(self, ws: websockets.ServerConnection) -> None:
         logger.info("iLeader connected from %s", ws.remote_address)
         self._ws = ws
+        self._reported_version_mismatch = False
         self._connected.set()
         try:
             async for message in ws:
@@ -385,9 +387,15 @@ class IPhoneLeaderServer:
         ) = vals
 
         if int(version) != MOTION_PROTOCOL_VERSION:
-            logger.warning(
-                "Unexpected protocol version: %s (expected %d)", version, MOTION_PROTOCOL_VERSION
-            )
+            # Once per connection, not once per frame: at the phone's frame
+            # rate this would bury every other line in the log.
+            if not self._reported_version_mismatch:
+                self._reported_version_mismatch = True
+                logger.error(
+                    "iLeader speaks motion protocol v%s, this server expects v%d. "
+                    "Ignoring all motion frames -- update whichever side is older.",
+                    int(version), MOTION_PROTOCOL_VERSION,
+                )
             return
 
         state = LeaderState(
