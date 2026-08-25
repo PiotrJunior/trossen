@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+# LeRobot discovers plugins by iterating installed distributions and importing
+# any whose name starts with "lerobot_teleoperator_". The distribution name and
+# the module name must therefore match exactly, underscores included.
+name = "lerobot_teleoperator_iphone"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "lerobot[core-scripts]>=0.6.0",
+    "msgpack>=1.0",
+    "numpy>=1.26",
+    "websockets>=12",
+    "zeroconf>=0.130",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lerobot_teleoperator_iphone"]
