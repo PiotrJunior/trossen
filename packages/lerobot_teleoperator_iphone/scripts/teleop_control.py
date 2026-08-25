@@ -37,6 +37,7 @@ import trossen_arm
 # to run this.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
+from lerobot_teleoperator_iphone import transforms  # noqa: E402
 from lerobot_teleoperator_iphone.server import (  # noqa: E402
     IPhoneLeaderServer,
     LeaderState,
@@ -75,85 +76,21 @@ MAX_LINEAR_SPEED_M_S = 0.25
 MAX_ANGULAR_SPEED_RAD_S = 1.5
 
 
-def quat_to_matrix(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
-    return np.array([
-        [1 - 2 * (qy**2 + qz**2), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
-        [2 * (qx * qy + qz * qw), 1 - 2 * (qx**2 + qz**2), 2 * (qy * qz - qx * qw)],
-        [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx**2 + qy**2)],
-    ])
-
-
-def rotvec_to_matrix(rotvec: np.ndarray) -> np.ndarray:
-    """Angle-axis rotation vector -> 3x3 rotation matrix (Rodrigues)."""
-    angle = np.linalg.norm(rotvec)
-    if angle < 1e-9:
-        return np.eye(3)
-    axis = rotvec / angle
-    k = np.array([
-        [0, -axis[2], axis[1]],
-        [axis[2], 0, -axis[0]],
-        [-axis[1], axis[0], 0],
-    ])
-    return np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * (k @ k)
-
-
-def matrix_to_rotvec(r: np.ndarray) -> np.ndarray:
-    """3x3 rotation matrix -> angle-axis rotation vector (Rodrigues)."""
-    cos_angle = np.clip((np.trace(r) - 1) / 2, -1.0, 1.0)
-    angle = np.arccos(cos_angle)
-    if angle < 1e-6:
-        return np.zeros(3)
-    axis = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]]) / (2 * np.sin(angle))
-    return axis * angle
-
-
-def matrix_to_quat(r: np.ndarray) -> np.ndarray:
-    """3x3 rotation matrix -> quaternion (qx, qy, qz, qw)."""
-    trace = np.trace(r)
-    if trace > 0:
-        s = 0.5 / np.sqrt(trace + 1.0)
-        qw = 0.25 / s
-        qx = (r[2, 1] - r[1, 2]) * s
-        qy = (r[0, 2] - r[2, 0]) * s
-        qz = (r[1, 0] - r[0, 1]) * s
-    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
-        s = 2.0 * np.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2])
-        qw = (r[2, 1] - r[1, 2]) / s
-        qx = 0.25 * s
-        qy = (r[0, 1] + r[1, 0]) / s
-        qz = (r[0, 2] + r[2, 0]) / s
-    elif r[1, 1] > r[2, 2]:
-        s = 2.0 * np.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2])
-        qw = (r[0, 2] - r[2, 0]) / s
-        qx = (r[0, 1] + r[1, 0]) / s
-        qy = 0.25 * s
-        qz = (r[1, 2] + r[2, 1]) / s
-    else:
-        s = 2.0 * np.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1])
-        qw = (r[1, 0] - r[0, 1]) / s
-        qx = (r[0, 2] + r[2, 0]) / s
-        qy = (r[1, 2] + r[2, 1]) / s
-        qz = 0.25 * s
-    return np.array([qx, qy, qz, qw])
+# quat_to_matrix / rotvec_to_matrix / matrix_to_rotvec / matrix_to_quat used to
+# be defined here as well as in transforms.py. Two copies of the same rotation
+# math is exactly how the wire format and the Tool default drifted; use one.
 
 
 def cartesian_to_matrix(cartesian: np.ndarray) -> np.ndarray:
     """[x, y, z, rx, ry, rz] (as returned by get_cartesian_positions) -> 4x4."""
     m = np.eye(4)
-    m[:3, :3] = rotvec_to_matrix(np.asarray(cartesian[3:]))
+    m[:3, :3] = transforms.rotvec_to_matrix(np.asarray(cartesian[3:]))
     m[:3, 3] = cartesian[:3]
     return m
 
 
-def leader_pose_to_matrix(state: LeaderState) -> np.ndarray:
-    m = np.eye(4)
-    m[:3, :3] = quat_to_matrix(*state.orientation)
-    m[:3, 3] = state.position
-    return m
-
-
 def cartesian_target(
-    sync_origin: np.ndarray, leader_origin: np.ndarray, state: LeaderState
+    sync_origin: np.ndarray, leader_origin: tuple, state: LeaderState
 ) -> np.ndarray:
     """Where the arm should go: its own pose at the moment Sync was pressed,
     composed with the phone's motion since that press -> [x, y, z, rx, ry, rz].
@@ -163,16 +100,26 @@ def cartesian_target(
     it in the meantime (by hand in Free Drive, or by an external policy). A
     stale idea of where the arm "should" be can't drag it anywhere.
 
-    `leader_origin` is the phone's first frame of the engagement, so
-    `inv(leader_origin) @ ...` measures from the press regardless of what the
-    phone's own numbers are anchored to. As of motion protocol v5 the phone
-    already sends motion since the press, making this division a near-no-op --
-    it is kept because it also absorbs the frame of latency between the press
-    and the first frame that carries it.
+    As of protocol v6 the phone sends a raw camera pose and this computes the
+    motion, where previously the phone computed it and this divided out its
+    bookkeeping. `leader_origin` is the phone's raw pose frozen at the press,
+    as `(position, quaternion)`.
     """
-    delta = np.linalg.inv(leader_origin) @ leader_pose_to_matrix(state)
+    translation, rotvec = transforms.leader_motion(
+        current_position=state.camera_position,
+        current_quat=state.camera_orientation,
+        home_position=leader_origin[0],
+        home_quat=leader_origin[1],
+        calibration_quat=state.calibration,
+        translation_gains=state.translation_gains,
+        rotation_gains=state.rotation_gains,
+    )
+    delta = np.eye(4)
+    delta[:3, :3] = transforms.rotvec_to_matrix(rotvec)
+    delta[:3, 3] = translation
+
     target = sync_origin @ delta
-    return np.concatenate([target[:3, 3], matrix_to_rotvec(target[:3, :3])])
+    return np.concatenate([target[:3, 3], transforms.matrix_to_rotvec(target[:3, :3])])
 
 
 def robot_relative_pose(
@@ -183,7 +130,7 @@ def robot_relative_pose(
     sent-pose row is anchored to the current Sync press, so the two rows are
     not expected to agree."""
     relative = np.linalg.inv(home) @ cartesian_to_matrix(current_cartesian)
-    return relative[:3, 3], matrix_to_quat(relative[:3, :3])
+    return relative[:3, 3], transforms.matrix_to_quat(relative[:3, :3])
 
 
 def goal_time_for(current_cartesian: np.ndarray, target: np.ndarray) -> float:
@@ -200,9 +147,9 @@ def goal_time_for(current_cartesian: np.ndarray, target: np.ndarray) -> float:
     # aren't a vector space (e.g. +pi and -pi about one axis are the same
     # orientation but differ by 2pi as vectors, implying a huge bogus move).
     relative_rotation = (
-        rotvec_to_matrix(target[3:]) @ rotvec_to_matrix(current_cartesian[3:]).T
+        transforms.rotvec_to_matrix(target[3:]) @ transforms.rotvec_to_matrix(current_cartesian[3:]).T
     )
-    angular = float(np.linalg.norm(matrix_to_rotvec(relative_rotation)))
+    angular = float(np.linalg.norm(transforms.matrix_to_rotvec(relative_rotation)))
     return max(
         linear / MAX_LINEAR_SPEED_M_S,
         angular / MAX_ANGULAR_SPEED_RAD_S,
@@ -272,7 +219,8 @@ def main() -> None:
     # so whatever moved the arm between engagements is simply absorbed.
     syncing = False
     sync_origin = np.eye(4)
-    leader_origin = np.eye(4)
+    # The phone's RAW camera pose at the press, as (position, quaternion).
+    leader_origin: tuple = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
 
     print("Waiting for iLeader to connect...")
     with IPhoneLeaderServer() as leader:
@@ -339,12 +287,22 @@ def main() -> None:
                         time.sleep(LOOP_PERIOD_S)
                         continue
 
+                    if not state.home_valid:
+                        # No calibration reference, so there is no basis to
+                        # interpret the phone's motion in. v5 could not reach
+                        # here -- the phone withheld the pose entirely -- but
+                        # now it sends a raw reading regardless and the host
+                        # has to decide.
+                        syncing = False
+                        time.sleep(LOOP_PERIOD_S)
+                        continue
+
                     if not syncing:
                         # Rising edge of Sync: anchor to where the arm and the
                         # phone actually are right now, so the first command
                         # of this engagement is exactly the arm's current pose.
                         sync_origin = cartesian_to_matrix(current_cartesian)
-                        leader_origin = leader_pose_to_matrix(state)
+                        leader_origin = (state.camera_position, state.camera_orientation)
                         syncing = True
 
                     target = cartesian_target(sync_origin, leader_origin, state)

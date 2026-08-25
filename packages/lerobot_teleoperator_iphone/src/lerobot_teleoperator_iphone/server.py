@@ -42,7 +42,13 @@ logger = logging.getLogger(__name__)
 
 # v4 added success/fail (episode outcome labels for HIL-SERL-style data
 # collection), extending the wire array from 14 to 16 elements.
-MOTION_PROTOCOL_VERSION = 5
+MOTION_PROTOCOL_VERSION = 6
+
+#: Elements in one motion frame. v6 widened it from 16: the phone now sends its
+#: raw camera pose plus the inputs the host needs to interpret it (calibration
+#: rotation, validity, and the six live gains) instead of a pose it computed
+#: itself.
+MOTION_FRAME_LEN = 27
 
 # Versions the outbound (server -> phone) robot-state array independently of
 # MOTION_PROTOCOL_VERSION, which versions the inbound one.
@@ -131,10 +137,34 @@ STALE_AFTER_S = 0.2
 
 @dataclasses.dataclass(frozen=True)
 class LeaderState:
-    """One decoded pose + button frame from the iPhone leader."""
+    """One decoded frame from the iPhone leader.
 
-    position: tuple[float, float, float]  # (x, y, z) meters
-    orientation: tuple[float, float, float, float]  # (qx, qy, qz, qw)
+    As of protocol v6 the pose is the phone's RAW ARKit camera pose -- a sensor
+    reading, not a command. Under v5 and earlier it was the motion the phone
+    had already computed: delta since the Sync press, rotated into the
+    calibration basis, scaled, and converted to the robot's axes. All of that
+    now happens host-side, in `transforms.leader_motion`.
+
+    Hence `camera_position` / `camera_orientation` rather than the old
+    `position` / `orientation`: the numbers mean something entirely different,
+    and a rename makes every caller stop and look instead of silently
+    interpreting a sensor reading as a command.
+    """
+
+    # Raw ARKit camera pose, phone's world frame.
+    camera_position: tuple[float, float, float]  # (x, y, z) meters
+    camera_orientation: tuple[float, float, float, float]  # (qx, qy, qz, qw)
+
+    # "Set Robot Home" reference. ROTATION ONLY -- the translation is unused,
+    # asserted by the golden harness in iphone-leader/tools/golden.
+    calibration: tuple[float, float, float, float]  # (qx, qy, qz, qw)
+    home_valid: bool  # False until the operator has set a reference this session
+
+    # Live operator gains, already resolved from the phone's unified/per-axis
+    # toggle, so nothing here needs to know that toggle exists.
+    translation_gains: tuple[float, float, float]
+    rotation_gains: tuple[float, float, float]
+
     sync: bool
     tool: float
     recording: bool
@@ -371,19 +401,25 @@ class IPhoneLeaderServer:
         vals = msgpack.unpackb(message)
 
         # Diagnostics frames are a msgpack string; motion frames are always a
-        # 16-element array (see MOTION_PROTOCOL_VERSION in Networking.swift).
+        # MOTION_FRAME_LEN array (see MOTION_PROTOCOL_VERSION in Networking.swift).
         if isinstance(vals, (str, bytes)):
             text = vals.decode() if isinstance(vals, bytes) else vals
             logger.info("[iLeader] %s", text)
             return
 
-        if len(vals) != 16:
-            logger.warning("Unexpected message length: %d", len(vals))
+        if len(vals) != MOTION_FRAME_LEN:
+            logger.warning(
+                "Unexpected message length: %d (expected %d)", len(vals), MOTION_FRAME_LEN
+            )
             return
 
         (
-            version, tx, ty, tz, qx, qy, qz, qw,
-            sync, tool, recording, discard, free_drive, success, fail, src_ts,
+            version,
+            tx, ty, tz, qx, qy, qz, qw,
+            hqx, hqy, hqz, hqw, home_valid,
+            sync, tool, recording, discard, free_drive, success, fail,
+            tsx, tsy, tsz, rsx, rsy, rsz,
+            src_ts,
         ) = vals
 
         if int(version) != MOTION_PROTOCOL_VERSION:
@@ -399,8 +435,12 @@ class IPhoneLeaderServer:
             return
 
         state = LeaderState(
-            position=(tx, ty, tz),
-            orientation=(qx, qy, qz, qw),
+            camera_position=(tx, ty, tz),
+            camera_orientation=(qx, qy, qz, qw),
+            calibration=(hqx, hqy, hqz, hqw),
+            home_valid=bool(home_valid),
+            translation_gains=(tsx, tsy, tsz),
+            rotation_gains=(rsx, rsy, rsz),
             sync=bool(sync),
             tool=tool,
             recording=bool(recording),
