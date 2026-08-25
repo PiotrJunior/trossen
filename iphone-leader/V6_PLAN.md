@@ -106,7 +106,8 @@ Each of these is currently correct and easy to break by accident:
 
 ## 7. Risks
 
-**The axis conversion is the dangerous part.** It is nine hand-written signed
+**The axis conversion is the dangerous part.** *(Now resolved -- see §7a and
+step 2 above. Kept here for the record.)* It is nine hand-written signed
 numbers, and getting one sign wrong produces an arm that moves confidently in
 the wrong direction rather than one that obviously fails.
 
@@ -121,18 +122,83 @@ version number is the only thing that can catch a mismatch, and both sides
 already refuse mismatched versions and say so — the host logs it once per
 connection, the phone shows it on screen.
 
+## 7a. Findings from executing steps 1-2
+
+Both turned up because the reference capture exists. Neither would have been
+found by testing the Python against itself.
+
+### A NaN could reach the arm (fixed)
+
+The rotation extraction divides by the rotation's own magnitude, so a rotation
+of exactly zero gives 0/0. The result was not caught by the guard immediately
+below it, because comparisons against NaN are always false -- so a NaN
+travelled all the way out as the commanded orientation, and nothing between
+the phone and the arm checked.
+
+Reaching it needs ARKit to hand over a frame whose rotation exactly equals the
+one frozen at the Sync press. Hand-steadiness will not do that; a repeated
+transform during relocalisation or degraded tracking will. Fixed in
+`a570b4e`, in the app, independent of v6.
+
+### The app scales rotations the long way round (NOT fixed -- decision needed)
+
+Apple's quaternion type reports a rotation's angle in the range 0 to 360
+degrees, and the conversion the app uses does not always pick the short way
+round. Past roughly a half turn of wrist it reports, say, 198 degrees rather
+than the equivalent -162.
+
+Those describe the same orientation, so this is invisible -- until the gain is
+applied. At a gain of 2, 198 becomes 396, which wraps back to 36 degrees;
+-162 becomes -324, which does not. So beyond about half a turn of wrist, what
+the arm does depends on which of two equivalent representations the conversion
+happened to produce.
+
+This was disagreeing on **104 of the 431 reference cases**. The Python port now
+reproduces it deliberately, so the port is faithful.
+
+**Worth deciding separately:** the short-way reading is the more defensible
+convention, and switching to it would make large wrist rotations behave
+predictably. But it changes what the arm does for real inputs, so it needs its
+own hardware validation rather than riding along inside a port. Left as-is for
+now.
+
 ## 8. Order of work
 
 The app keeps working throughout; nothing is deleted until its replacement is
 proven.
 
-1. **Capture reference data.** Add a temporary line to the app that writes out
-   its inputs and its computed output for every frame. Run through a few
-   hundred deliberate motions — each direction alone, each rotation alone, some
-   combined. Save the result.
-2. **Write the Python side** and check it reproduces that file.
+1. ~~**Capture reference data.**~~ **Done** (`a570b4e`), and better than
+   planned: rather than instrumenting the running app and doing motions by
+   hand, the math moved into `iLeader/LeaderMath.swift`, which imports nothing
+   but `simd`. `tools/golden/run.sh` compiles *that file itself* into a
+   command-line program and generates 431 cases covering each axis, each
+   rotation including near a half turn, rotated calibrations, both gain modes,
+   and 400 random poses. The fixture is therefore produced by the app's own
+   code and the real compiler, and regenerating it takes seconds.
+
+   The harness also asserts two things v6 depends on: that the calibration's
+   translation is genuinely unused (so four floats is enough), and that no
+   input produces a non-finite output.
+
+2. ~~**Write the Python side.**~~ **Done** (`b25ad52`, teleoperator branch).
+   All 431 cases reproduce to ~2e-5 -- the residual is the phone computing in
+   32-bit where the host uses 64-bit, so the port is the more precise of the
+   two. Any sign or axis error would miss by orders of magnitude, not 2e-5.
+
 3. **Change the wire format** on both sides together.
 4. **Delete the Swift math** last.
+
+### A sequencing consequence of one-branch-per-package
+
+Steps 3 and 4 straddle two packages. The phone and `iphone_leader_server.py`
+live here; the ported math lives in the teleoperator package on its own branch.
+Once the phone stops computing poses, the only thing that can drive the arm is
+the host-side port -- so `teleop_control.py` has to reach across that boundary.
+
+So steps 3-4 cannot land cleanly while the two are separate. Either the
+teleoperator package gets built out far enough to own the teleop path
+end-to-end and `teleop_control.py` starts importing from it, or the branches
+merge first. Worth choosing deliberately rather than discovering mid-change.
 
 ## 9. How to check this without reading Swift
 
