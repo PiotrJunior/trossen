@@ -12,6 +12,6 @@
 set -eu
 cd "$(dirname "$0")"
 OUT="${1:-golden_leader_motion.csv}"
-swiftc -O -o /tmp/ileader_golden main.swift ../../iLeader/LeaderMath.swift
+swiftc -O -o /tmp/ileader_golden main.swift reference.swift ../../iLeader/LeaderMath.swift
 /tmp/ileader_golden > "$OUT"
 echo "wrote $(($(wc -l < "$OUT") - 1)) cases to $OUT"

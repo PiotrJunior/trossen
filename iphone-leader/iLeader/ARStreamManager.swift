@@ -22,7 +22,6 @@ nonisolated private struct FrameSnapshot: Sendable {
     let success: Bool
     let fail: Bool
     let robotHome: simd_float4x4?
-    let leaderHome: simd_float4x4?
     let translation: AxisScale
     let rotation: AxisScale
 }
@@ -53,7 +52,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
     private var robotStateStaleTimer: Timer?
     @Published var trackingState: ARCamera.TrackingState = .notAvailable
     @Published var robotHomeCalib: simd_float4x4? = nil
-    @Published var leaderHomeCalib: simd_float4x4? = nil
     /// The scale settings as the send path wants them. The individual
     /// @Published properties stay because SettingsPage binds to each one.
     var translationAxisScale: AxisScale {
@@ -71,11 +69,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         robotHomeCalib = transform
     }
 
-    /// Call when Sync is pressed: freezes the phone pose that this
-    /// engagement's motion is measured from.
-    func beginSyncEngagement() {
-        leaderHomeCalib = currentTransform
-    }
     @Published var translationUnified: Bool = {
         if UserDefaults.standard.object(forKey: "translationUnified") == nil { return true }
         return UserDefaults.standard.bool(forKey: "translationUnified")
@@ -307,7 +300,6 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
             success: buttonSuccess,
             fail: buttonFail,
             robotHome: robotHomeCalib,
-            leaderHome: leaderHomeCalib,
             translation: translationAxisScale,
             rotation: rotationAxisScale
         )
@@ -322,32 +314,40 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         let client = wsClient!
 
         Task.detached {
-            let sentPose: Pose?
-            // Defensive: Free Drive and Sync are mutually exclusive at the UI
-            // level already, but never compute a position target while Free
-            // Drive is on regardless -- the two are different arm control
-            // modes (position vs. external-effort) and must not overlap.
-            if snapshot.sync, !snapshot.freeDrive,
-               let robotHome = snapshot.robotHome, let leaderHome = snapshot.leaderHome {
-                sentPose = leaderMotion(
-                    transform: snapshot.transform,
-                    leaderHome: leaderHome,
-                    robotHome: robotHome,
-                    translation: snapshot.translation,
-                    rotation: snapshot.rotation
-                )
-            } else {
-                sentPose = nil
-            }
+            // No pose math here any more. v6 sends a raw camera reading and
+            // the host derives the command, including the Free Drive / Sync
+            // interlock that used to be enforced by declining to compute one.
+            let t = snapshot.transform.columns.3
+            let cameraPosition = SIMD3<Float>(t.x, t.y, t.z)
+            let cameraOrientation = simd_quatf(rotationOnly(snapshot.transform))
+            let calibration = snapshot.robotHome.map { simd_quatf(rotationOnly($0)) }
+
+            // Shows the raw camera pose now rather than a computed command,
+            // since there no longer is one. Still the most useful thing in
+            // that row: it goes dead the moment tracking does.
+            let shown = Pose(tx: cameraPosition.x, ty: cameraPosition.y, tz: cameraPosition.z,
+                             qx: cameraOrientation.vector.x, qy: cameraOrientation.vector.y,
+                             qz: cameraOrientation.vector.z, qw: cameraOrientation.vector.w)
             DispatchQueue.main.async { [weak self] in
-                self?.lastSentPose = sentPose
+                self?.lastSentPose = shown
             }
 
-            client.send(pose: sentPose,
-                        buttonSync: snapshot.sync, toolValue: snapshot.toolValue,
-                        buttonRecording: snapshot.recording, buttonDiscard: snapshot.discard,
-                        buttonFreeDrive: snapshot.freeDrive, buttonSuccess: snapshot.success,
-                        buttonFail: snapshot.fail, srcTimestamp: snapshot.frameTimestamp)
+            client.send(MotionFrame(
+                cameraPosition: cameraPosition,
+                cameraOrientation: cameraOrientation,
+                calibration: calibration ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+                homeValid: calibration != nil,
+                sync: snapshot.sync,
+                toolValue: snapshot.toolValue,
+                recording: snapshot.recording,
+                discard: snapshot.discard,
+                freeDrive: snapshot.freeDrive,
+                success: snapshot.success,
+                fail: snapshot.fail,
+                translationGains: snapshot.translation.resolved,
+                rotationGains: snapshot.rotation.resolved,
+                srcTimestamp: snapshot.frameTimestamp
+            ))
         }
     }
 
@@ -357,11 +357,25 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         Task.detached {
             // No ARFrame here; CACurrentMediaTime() is the same mach monotonic
             // clock as ARFrame.timestamp, so the source timestamp stays comparable.
-            client.send(pose: nil,
-                        buttonSync: false, toolValue: toolDefault,
-                        buttonRecording: false, buttonDiscard: false, buttonFreeDrive: false,
-                        buttonSuccess: false, buttonFail: false,
-                        srcTimestamp: CACurrentMediaTime())
+            client.send(MotionFrame(
+                cameraPosition: .zero,
+                cameraOrientation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+                calibration: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+                // Not "no calibration set" so much as "do not act on this
+                // frame at all" -- it exists to release every button on the
+                // way to the background, not to report a pose.
+                homeValid: false,
+                sync: false,
+                toolValue: toolDefault,
+                recording: false,
+                discard: false,
+                freeDrive: false,
+                success: false,
+                fail: false,
+                translationGains: SIMD3(repeating: 1),
+                rotationGains: SIMD3(repeating: 1),
+                srcTimestamp: CACurrentMediaTime()
+            ))
         }
     }
 

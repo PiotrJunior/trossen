@@ -283,12 +283,14 @@ struct ControlPage: View {
                     buttonSync = false
                     return
                 }
+                // No engagement reference to freeze: the host watches the
+                // sync flag and snapshots the raw camera pose on the rising
+                // edge itself, which also absorbs the frame of latency
+                // between the press and the frame carrying it.
                 manager.buttonSync = true
-                manager.beginSyncEngagement()
             } else {
                 syncReleasedAt = Date()
                 manager.buttonSync = false
-                manager.leaderHomeCalib = nil
             }
         }
         .onChange(of: toolValue) { manager.toolValue = toolValue }

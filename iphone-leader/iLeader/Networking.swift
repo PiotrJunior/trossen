@@ -4,6 +4,11 @@ import Network
 import MessagePack
 import QuartzCore
 
+// v6 moved all pose math to the host. The array carries a RAW ARKit camera
+// reading plus what the host needs to interpret it -- the calibration
+// rotation, whether one has been set, and the six live gains -- where v5 sent
+// a pose this app had already computed. 16 elements -> 27.
+//
 // v5 changed what the pose *means* without changing the array's shape: it is
 // now the phone's scaled motion since this engagement's Sync press, expressed
 // in the robot-home basis, rather than that motion composed onto an offset
@@ -16,7 +21,7 @@ import QuartzCore
 // data collection), extending the wire array from 14 to 16 elements. Also
 // replaced buttonResetEnv (momentary, unused/no consumer) with
 // buttonFreeDrive (continuous gravity-compensation toggle), same array slot.
-private let motionProtocolVersion: Double = 5.0
+private let motionProtocolVersion: Double = 6.0
 
 /// Log level for diagnostics strings relayed to the ROS logs. The prefix is
 /// parsed and stripped by the ROS client.
@@ -144,10 +149,8 @@ final class WebSocketMotionClient: @unchecked Sendable {
         }
     }
 
-    nonisolated func send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonFreeDrive: Bool, buttonSuccess: Bool, buttonFail: Bool, srcTimestamp: Double) {
-        queue.async { [weak self] in
-            self?._send(pose: pose, buttonSync: buttonSync, toolValue: toolValue, buttonRecording: buttonRecording, buttonDiscard: buttonDiscard, buttonFreeDrive: buttonFreeDrive, buttonSuccess: buttonSuccess, buttonFail: buttonFail, srcTimestamp: srcTimestamp)
-        }
+    nonisolated func send(_ frame: MotionFrame) {
+        queue.async { [weak self] in self?._send(frame) }
     }
 
     /// Sends a human-readable diagnostics line as a msgpack string. The ROS
@@ -335,25 +338,32 @@ final class WebSocketMotionClient: @unchecked Sendable {
         ))
     }
 
-    private func _send(pose: Pose?, buttonSync: Bool, toolValue: Float, buttonRecording: Bool, buttonDiscard: Bool, buttonFreeDrive: Bool, buttonSuccess: Bool, buttonFail: Bool, srcTimestamp: Double) {
+    private func _send(_ frame: MotionFrame) {
         guard let conn = connection else { return }
 
-        let p = pose ?? Pose(tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1)
-        // Homogeneous float64 array (protocol v4): widened from float32 so the
-        // absolute ARKit capture timestamp (v[15], seconds since boot) keeps
-        // sub-frame precision. ROS/Python decode every element as a double.
+        let q = frame.cameraOrientation.vector
+        let c = frame.calibration.vector
+        // Homogeneous float64 array. Widened from float32 in v4 so the
+        // absolute ARKit capture timestamp (seconds since boot) keeps
+        // sub-frame precision; Python decodes every element as a double.
+        //
+        // Order must match the unpack in the teleoperator package's server.py.
         let array: [Double] = [
             motionProtocolVersion,
-            Double(p.tx), Double(p.ty), Double(p.tz),
-            Double(p.qx), Double(p.qy), Double(p.qz), Double(p.qw),
-            buttonSync ? 1.0 : 0.0,
-            Double(toolValue),
-            buttonRecording ? 1.0 : 0.0,
-            buttonDiscard ? 1.0 : 0.0,
-            buttonFreeDrive ? 1.0 : 0.0,
-            buttonSuccess ? 1.0 : 0.0,
-            buttonFail ? 1.0 : 0.0,
-            srcTimestamp,
+            Double(frame.cameraPosition.x), Double(frame.cameraPosition.y), Double(frame.cameraPosition.z),
+            Double(q.x), Double(q.y), Double(q.z), Double(q.w),
+            Double(c.x), Double(c.y), Double(c.z), Double(c.w),
+            frame.homeValid ? 1.0 : 0.0,
+            frame.sync ? 1.0 : 0.0,
+            Double(frame.toolValue),
+            frame.recording ? 1.0 : 0.0,
+            frame.discard ? 1.0 : 0.0,
+            frame.freeDrive ? 1.0 : 0.0,
+            frame.success ? 1.0 : 0.0,
+            frame.fail ? 1.0 : 0.0,
+            Double(frame.translationGains.x), Double(frame.translationGains.y), Double(frame.translationGains.z),
+            Double(frame.rotationGains.x), Double(frame.rotationGains.y), Double(frame.rotationGains.z),
+            frame.srcTimestamp,
         ]
 
         guard let data = try? MessagePackEncoder().encode(array) else { return }
