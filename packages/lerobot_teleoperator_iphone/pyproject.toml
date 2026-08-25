@@ -17,6 +17,11 @@ dependencies = [
     "zeroconf>=0.130",
 ]
 
+[project.scripts]
+# Mode B only. Mode A uses the stock lerobot-record with
+# --robot.action_space=delta and needs nothing from here.
+lerobot-record-iphone = "lerobot_teleoperator_iphone.record:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["lerobot_teleoperator_iphone"]
