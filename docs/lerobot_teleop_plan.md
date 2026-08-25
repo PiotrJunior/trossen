@@ -25,24 +25,22 @@ and no arm.** Feed it recorded frames, assert on the deltas.
 
 ## 2. Wire format (v6)
 
-24 float64 elements, msgpack array. Bump `MOTION_PROTOCOL_VERSION` to 6.
+**27** float64 elements, msgpack array. `MOTION_PROTOCOL_VERSION = 6`,
+`MOTION_FRAME_LEN = 27`. Implemented -- this is the layout, not a sketch.
 
-| idx | field | notes |
-|-----|-------|-------|
-| 0 | `version` | 6 |
-| 1–3 | `tx, ty, tz` | raw ARKit camera translation |
-| 4–7 | `qx, qy, qz, qw` | raw ARKit camera rotation |
-| 8–11 | `hqx, hqy, hqz, hqw` | calibration reference, **rotation only** |
-| 12 | `home_valid` | 0/1 |
-| 13 | `sync` | |
-| 14 | `tool` | 0..1 slider |
-| 15–18 | `recording, discard, free_drive, success` | |
-| 19 | `fail` | |
-| 20–22 | `tscale_x/y/z` | resolved gains |
-| 23 | `rscale_x/y/z`, `src_ts` | *(see note)* |
-
-*(Field count above is illustrative; fix the exact indices when implementing —
-the point is the content, and that rotation scales and `src_ts` are present.)*
+| idx | field |
+|-----|-------|
+| 0 | `version` (6) |
+| 1-3 | `tx, ty, tz` — raw ARKit camera translation |
+| 4-7 | `qx, qy, qz, qw` — raw ARKit camera rotation |
+| 8-11 | `hqx, hqy, hqz, hqw` — calibration reference, **rotation only** |
+| 12 | `home_valid` |
+| 13 | `sync` |
+| 14 | `tool` (0..1) |
+| 15-19 | `recording, discard, free_drive, success, fail` |
+| 20-22 | `tscale_x, tscale_y, tscale_z` — resolved gains |
+| 23-25 | `rscale_x, rscale_y, rscale_z` |
+| 26 | `src_ts` |
 
 Three deliberate choices:
 
