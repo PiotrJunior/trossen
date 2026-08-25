@@ -71,9 +71,14 @@ packages/lerobot_teleoperator_iphone/
     processor.py                    # ReanchorStep
     record.py                       # custom entry point
   tests/
-    test_transforms.py              # golden vectors -- see §9
+    test_transforms.py              # golden vectors -- see §11
+    test_server_frame.py            # v6 frame decoding
     test_teleoperator.py            # fed synthetic frames, no hardware
 ```
+
+Status: `server.py`, `transforms.py`, `test_transforms.py` and
+`test_server_frame.py` exist and pass (445 tests). `config_iphone.py`,
+`iphone.py`, `processor.py` and `record.py` are still design.
 
 `pyproject.toml` mirrors the robot package: setuptools, `where = ["src"]`,
 `requires-python = ">=3.12,<3.13"`.
@@ -113,15 +118,26 @@ implementation. It is the thing the constant is checked against.
 
 ### 4.2 Function list
 
+As implemented:
+
 ```python
-P: np.ndarray                                  # the constant above
+P: np.ndarray                    # the constant above
 quat_to_matrix(qx, qy, qz, qw) -> 3x3
-matrix_to_rotvec(R) -> (3,)                    # quaternion branch, as kinematics.py
+matrix_to_quat(R) -> (4,)        # (x, y, z, w); matches simd's branch selection
+simd_axis_angle(R) -> (3,)       # bug-compatible with the phone; range [0, 2pi)
+matrix_to_rotvec(R) -> (3,)      # canonical, range [0, pi]
 rotvec_to_matrix(v) -> 3x3
-arkit_to_ros_translation(v) -> (3,)            # P @ v
-arkit_to_ros_rotation(R) -> 3x3                # P @ R @ P.T
-scale_axes(v, gains) -> (3,)                   # per-axis, in the ROS naming
+scale_axes(v, gains) -> (3,)
+leader_motion(...) -> (translation, rotvec)
 ```
+
+The separate `arkit_to_ros_*` helpers were not worth their names: `P @ v` and
+`P @ R @ P.T` read more clearly inline, at the one place each is used.
+
+**Why there are two rotation extractors** is the important entry. simd's
+`.angle` is `2*acos(w)` and `simd_quatf(matrix)` does not canonicalise to
+w >= 0, so past roughly a half turn the phone reads a rotation the LONG way
+round. Identical orientations, until a gain is applied — see §11.1.
 
 `matrix_to_rotvec` and `rotvec_to_matrix` duplicate `kinematics.py` in the
 robot package. Deliberate: a leader plugin must not depend on a specific
@@ -138,10 +154,13 @@ SIMD3(v.x * scaleY, v.y * scaleZ, v.z * scaleX)
 ```
 
 That permutation is not a typo — it is the `P` mapping expressed in index form
-(ROS x ↔ ARKit z, ROS y ↔ ARKit x, ROS z ↔ ARKit y). Port it as **applying
-gains after the remap**, in the ROS frame, where it becomes an ordinary
-component-wise multiply. Then check that against the golden vectors, which
-will catch it if the two orderings are not equivalent under the scaling.
+(ROS x ↔ ARKit z, ROS y ↔ ARKit x, ROS z ↔ ARKit y).
+
+The plan here was to port it as "remap first, then multiply component-wise",
+which reads better. **That was not done**: the two orderings are not
+interchangeable once the rotation branch of §11.1 is in play, and the fixture
+is the authority. The Swift's form is kept verbatim, with the reasoning in the
+docstring.
 
 ## 5. `server.py`
 
@@ -149,13 +168,14 @@ Moved from `iphone-leader/iphone_leader_server.py`, not copied — two copies of
 a wire format is how the tool-default bug happened. `teleop_control.py` imports
 from the installed plugin afterwards.
 
-Arrives with the freshness guard already in place (`STALE_AFTER_S = 0.2`,
-`get_state(max_age_s=...)`) and WebSocket ping keepalive. Changes needed:
+**Done.** Moved, and on v6: unpacks 27 elements, `LeaderState` carries the
+calibration quaternion, `home_valid` and the six gains, and
+`MOTION_PROTOCOL_VERSION` is 6. Arrived with the freshness guard
+(`STALE_AFTER_S = 0.2`) and WebSocket ping keepalive already in place.
 
-- unpack 24 elements instead of 17
-- extend `LeaderState` with the calibration quaternion, `home_valid`, and the
-  six gains
-- `MOTION_PROTOCOL_VERSION` → 6
+`position`/`orientation` became `camera_position`/`camera_orientation`. The
+numbers mean something entirely different under v6 — a sensor reading rather
+than a command — and a rename makes every caller stop and look.
 
 ## 6. `config_iphone.py`
 
