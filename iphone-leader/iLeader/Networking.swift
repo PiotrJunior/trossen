@@ -31,11 +31,6 @@ enum DiagLevel {
     }
 }
 
-struct Pose: Sendable {
-    let tx, ty, tz: Float
-    let qx, qy, qz, qw: Float
-}
-
 /// Versions the inbound (server -> phone) robot-state array independently of
 /// motionProtocolVersion, which versions the outbound one. Must match
 /// ROBOT_STATE_PROTOCOL_VERSION in iphone_leader_server.py.
@@ -91,21 +86,6 @@ let iLeaderBonjourDomain = "local."
 enum ServerTarget: Equatable {
     case manual(host: String, port: Int)
     case bonjour(name: String)
-}
-
-func arkitToROSPose(_ m: simd_float4x4) -> Pose {
-    let tx = -m.columns.3.z
-    let ty = -m.columns.3.x
-    let tz =  m.columns.3.y
-
-    let r = simd_float3x3(
-        SIMD3( m.columns.2.z,  m.columns.2.x, -m.columns.2.y),
-        SIMD3( m.columns.0.z,  m.columns.0.x, -m.columns.0.y),
-        SIMD3(-m.columns.1.z, -m.columns.1.x,  m.columns.1.y)
-    )
-    let q = simd_quatf(r)
-    return Pose(tx: tx, ty: ty, tz: tz,
-                qx: q.vector.x, qy: q.vector.y, qz: q.vector.z, qw: q.vector.w)
 }
 
 /// Dials out to the Python-side server (IPhoneLeaderServer) and streams pose

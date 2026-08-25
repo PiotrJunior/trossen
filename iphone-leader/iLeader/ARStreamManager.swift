@@ -5,25 +5,6 @@ import Combine
 
 // MARK: - AR Stream Manager
 
-/// Per-axis gain applied to the phone's motion before it goes on the wire.
-/// `unified` scales all three axes by `uniform`; otherwise each axis takes its
-/// own factor.
-///
-/// The stored factors are named for the *output* (ROS) axes, while the vectors
-/// they scale are still in the ARKit robot-home basis -- hence the rotation in
-/// `apply`. arkitToROSPose maps ARKit (+Y, ±X, ±Z) -> (Z, Y, X), so ROS X is
-/// ARKit z, ROS Y is ARKit x, ROS Z is ARKit y.
-nonisolated struct AxisScale: Sendable {
-    let unified: Bool
-    let uniform: Float
-    let x, y, z: Float
-
-    func apply(_ v: SIMD3<Float>) -> SIMD3<Float> {
-        if unified { return v * uniform }
-        return SIMD3<Float>(v.x * y, v.y * z, v.z * x)
-    }
-}
-
 /// Everything one ARKit frame needs to carry off the main actor. Captured as a
 /// unit so the detached send task has no way to reach back for live state --
 /// previously thirteen separate `captured*` locals, which is thirteen chances
@@ -341,39 +322,23 @@ final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
         let client = wsClient!
 
         Task.detached {
-            let poseToSendMatrix: simd_float4x4?
+            let sentPose: Pose?
             // Defensive: Free Drive and Sync are mutually exclusive at the UI
             // level already, but never compute a position target while Free
             // Drive is on regardless -- the two are different arm control
             // modes (position vs. external-effort) and must not overlap.
             if snapshot.sync, !snapshot.freeDrive,
                let robotHome = snapshot.robotHome, let leaderHome = snapshot.leaderHome {
-                let dp = snapshot.transform.columns.3 - leaderHome.columns.3
-                func rot(_ m: simd_float4x4) -> simd_float3x3 {
-                    simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
-                                  SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
-                                  SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
-                }
-                let dR = rot(snapshot.transform) * rot(leaderHome).inverse
-                let R_rh = rot(robotHome)
-                let R_rel = R_rh.inverse * dR * R_rh
-                let p_rel = R_rh.inverse * SIMD3<Float>(dp.x, dp.y, dp.z)
-
-                let sp = snapshot.translation.apply(p_rel)
-                let q = simd_quatf(R_rel)
-                let scaledOmega = snapshot.rotation.apply(q.axis * q.angle)
-                let mag = simd_length(scaledOmega)
-                let scaledQ: simd_quatf = (mag < 1e-6)
-                    ? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-                    : simd_quatf(angle: mag, axis: scaledOmega / mag)
-                var target = simd_float4x4(scaledQ)
-                target.columns.3 = SIMD4(sp.x, sp.y, sp.z, 1)
-                poseToSendMatrix = target
+                sentPose = leaderMotion(
+                    transform: snapshot.transform,
+                    leaderHome: leaderHome,
+                    robotHome: robotHome,
+                    translation: snapshot.translation,
+                    rotation: snapshot.rotation
+                )
             } else {
-                poseToSendMatrix = nil
+                sentPose = nil
             }
-
-            let sentPose = poseToSendMatrix.map(arkitToROSPose)
             DispatchQueue.main.async { [weak self] in
                 self?.lastSentPose = sentPose
             }
