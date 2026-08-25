@@ -1,14 +1,30 @@
 #!/usr/bin/env python3
-"""Connect to iLeader via WebSocket and toggle streaming every 10s."""
+"""Connect to iLeader via WebSocket and log its motion frames.
+
+Diagnostic only -- teleop_control.py is what actually drives the arm.
+
+STALE in one respect: the streaming on/off command below no longer does
+anything. The phone used to refuse to send until told to, which meant it was
+inert against a host that sent no telemetry; that gate was removed. The
+command is left in because sending it is harmless and this script is also used
+to check the link stays up under traffic.
+"""
 
 import asyncio
 import argparse
+import pathlib
+import sys
 import time
 import msgpack
 import websockets
 
+# Imported rather than redeclared: this file previously pinned its own copy at
+# 4 while the server moved to 5, so it would have rejected every frame the app
+# sent and blamed the app. Duplicated protocol constants are how that happens.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+from lerobot_teleoperator_iphone.server import MOTION_PROTOCOL_VERSION  # noqa: E402
+
 TOGGLE_INTERVAL = 10  # seconds
-MOTION_PROTOCOL_VERSION = 4
 
 frame_count = 0
 last_fps_time = time.monotonic()

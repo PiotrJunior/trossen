@@ -25,12 +25,24 @@ Hardware setup:
 
 from __future__ import annotations
 
+import pathlib
+import sys
 import time
 
 import numpy as np
 import trossen_arm
 
-from iphone_leader_server import IPhoneLeaderServer, LeaderState, RobotMode, RobotState
+# Resolvable whether or not the package is installed: scripts/ sits beside
+# src/, so point at it directly rather than requiring an editable install just
+# to run this.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from lerobot_teleoperator_iphone.server import (  # noqa: E402
+    IPhoneLeaderServer,
+    LeaderState,
+    RobotMode,
+    RobotState,
+)
 
 ARM_IP = "192.168.1.2"
 HOME_JOINTS = np.array([0.0, np.pi / 2, np.pi / 2, 0.0, 0.0, 0.0, 0.0])  # 6 arm joints + gripper
