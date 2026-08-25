@@ -143,6 +143,25 @@ class WXAICartesianConfig(RobotConfig):
     # wxai_cartesian.py.
     control_dofs: Literal[3, 6] = 6
 
+    # What the numbers in an action MEAN, which is a different question from
+    # how many there are.
+    #
+    # "absolute": ee.* is a pose in the base frame. What a policy should be
+    #   trained on -- every frame is self-contained, so a dropped frame or a
+    #   restarted episode can't drift, and the recorded target is exactly what
+    #   the arm was asked for.
+    #
+    # "delta": delta.* is motion since the operator engaged (plus a `sync`
+    #   channel marking engagement), resolved against the arm's own pose at the
+    #   rising edge. Lets a leader device drive the arm under the stock
+    #   `lerobot-record`, with no processor in between -- at the cost of a
+    #   dataset full of relative actions, which is a worse thing to train on.
+    #
+    # The key names differ between the two ON PURPOSE. Pointing a delta leader
+    # at an absolute robot then fails the missing-keys check in send_action on
+    # the first frame, instead of quietly interpreting motion as coordinates.
+    action_space: Literal["absolute", "delta"] = "absolute"
+
     # Home pose, as [x, y, z, rx, ry, rz] RELATIVE TO the tool pose at
     # ZERO_JOINTS: T_base_home = T_base_zero @ T_zero_home. Translation in m,
     # orientation as an angle-axis rotation vector in rad.
@@ -186,6 +205,10 @@ class WXAICartesianConfig(RobotConfig):
 
         if self.control_dofs not in (3, 6):
             raise ValueError(f"control_dofs must be 3 or 6, got {self.control_dofs}")
+        if self.action_space not in ("absolute", "delta"):
+            raise ValueError(
+                f'action_space must be "absolute" or "delta", got {self.action_space!r}'
+            )
         if self.loop_rate <= 0:
             raise ValueError("loop_rate must be > 0")
         if len(self.home_offset) != 6:
@@ -209,6 +232,11 @@ class WXAICartesianConfig(RobotConfig):
             logger.warning(
                 "home_offset rotation has magnitude > pi; valid but non-canonical, "
                 "the equivalent rotation below pi may be clearer"
+            )
+        if self.action_space == "delta":
+            logger.warning(
+                'action_space="delta" records relative actions. Fine for bring-up; '
+                "prefer absolute for anything you intend to train on."
             )
         if self.interpolation_space == "joint":
             logger.warning(

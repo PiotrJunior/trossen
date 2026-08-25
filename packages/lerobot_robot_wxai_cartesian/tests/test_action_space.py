@@ -9,6 +9,8 @@ import math
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 try:
@@ -24,6 +26,13 @@ try:
 except ImportError as exc:  # pragma: no cover
     AVAILABLE = False
     REASON = str(exc)
+
+# Without this the "skips cleanly" promise in the docstring is not kept:
+# AVAILABLE was computed and then never consulted, so every test in the file
+# failed with NameError instead of skipping.
+pytestmark = pytest.mark.skipif(
+    not AVAILABLE, reason=f"lerobot not installed: {REASON if not AVAILABLE else ''}"
+)
 
 
 def _robot(**kwargs):
@@ -123,3 +132,43 @@ if __name__ == "__main__":
                 print(f"  FAIL  {name}: {exc}")
     print(f"\n{'FAILED' if failures else 'all tests passed'} ({failures} failure(s))")
     raise SystemExit(1 if failures else 0)
+
+
+# --- delta action space -------------------------------------------------
+
+
+def test_delta_action_space_shapes():
+    robot = _robot(action_space="delta")
+    assert set(robot.action_features) == {
+        "delta.x", "delta.y", "delta.z", "delta.rx", "delta.ry", "delta.rz",
+        "sync", "gripper.pos",
+    }
+
+
+def test_delta_3dof_drops_rotation_but_keeps_sync():
+    robot = _robot(action_space="delta", control_dofs=3)
+    assert set(robot.action_features) == {"delta.x", "delta.y", "delta.z", "sync", "gripper.pos"}
+
+
+def test_delta_and_absolute_key_names_are_disjoint():
+    """The interlock: a delta leader pointed at an absolute robot must fail
+    the missing-keys check, not be reinterpreted as coordinates."""
+    absolute = set(_robot(action_space="absolute").action_features)
+    delta = set(_robot(action_space="delta").action_features)
+    assert not (absolute & delta) - {"gripper.pos"}
+
+
+def test_observation_is_independent_of_action_space():
+    assert (
+        set(_robot(action_space="delta").observation_features)
+        == set(_robot(action_space="absolute").observation_features)
+    )
+
+
+def test_invalid_action_space_rejected():
+    try:
+        _robot(action_space="relative")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("action_space='relative' should be rejected")

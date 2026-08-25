@@ -21,6 +21,13 @@ human-facing and relative, the wire format is machine-facing and absolute.**
     ``set_cartesian_positions`` and ``get_cartesian_positions`` are both
     defined as "measured in the base frame".
 
+    With ``action_space="delta"`` the action instead carries motion since the
+    operator engaged, interpreted in the frame of the pose held at that
+    instant (right multiplication -- see ``EngagementAnchor.resolve``). It is
+    resolved to an absolute base-frame goal before anything else touches it,
+    so everything downstream -- clamping, speed pacing, the driver call -- is
+    unchanged and still absolute.
+
 That leaves ``home_offset`` as the only relative quantity, and even that is
 effectively additive: the tool pose at ``ZERO_JOINTS`` has identity rotation,
 so the composition reduces to ``home_xyz = zero_xyz + offset_xyz``.
@@ -57,12 +64,18 @@ from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 from lerobot.robots.robot import Robot
 
+from .anchoring import EngagementAnchor
 from .config_wxai_cartesian import JOINT_NAMES, ZERO_JOINTS, WXAICartesianConfig
 from .kinematics import clamp_workspace, compose_cartesian, ensure_finite, goal_time_for
 
 logger = logging.getLogger(__name__)
 
 _EE_KEYS = ["ee.x", "ee.y", "ee.z", "ee.rx", "ee.ry", "ee.rz"]
+# Deliberately NOT the same strings as _EE_KEYS -- see action_space in the
+# config. A mismatched leader must fail the missing-keys check, not be
+# silently reinterpreted.
+_DELTA_KEYS = ["delta.x", "delta.y", "delta.z", "delta.rx", "delta.ry", "delta.rz"]
+_SYNC_KEY = "sync"
 _GRIPPER_KEY = "gripper.pos"
 
 _INTERPOLATION = {
@@ -97,6 +110,9 @@ class WXAICartesian(Robot):
 
         # Already absolute base-frame values, so unlike the poses above these
         # need nothing from the arm and resolve at construction.
+        # Only used when action_space="delta"; harmless otherwise.
+        self._anchor = EngagementAnchor()
+
         self._box_lo: np.ndarray | None = None
         self._box_hi: np.ndarray | None = None
         if config.safety.workspace_min_m is not None:
@@ -110,8 +126,17 @@ class WXAICartesian(Robot):
 
     @property
     def action_features(self) -> dict:
-        keys = _EE_KEYS[:3] if self.config.control_dofs == 3 else list(_EE_KEYS)
+        names = _DELTA_KEYS if self.config.action_space == "delta" else _EE_KEYS
+        keys = names[:3] if self.config.control_dofs == 3 else list(names)
+        if self.config.action_space == "delta":
+            # Engagement state has to travel with the motion it qualifies:
+            # the same delta means "hold still" on a released frame and "move
+            # there" on an engaged one.
+            keys.append(_SYNC_KEY)
         if self.config.gripper_enabled:
+            # Absolute in both modes. The gripper has no re-anchoring problem
+            # to solve -- a leader's slider already reports where it wants the
+            # jaws, not how far they should shift from wherever they are.
             keys.append(_GRIPPER_KEY)
         return dict.fromkeys(keys, float)
 
@@ -197,6 +222,10 @@ class WXAICartesian(Robot):
         """Idempotent runtime setup. Also re-run after error recovery, since
         the pinned gripper position is runtime state."""
         self._ensure_connected()
+        # The arm may have sagged or been repositioned while faulted, so an
+        # origin captured before that no longer describes anything. Dropping
+        # it makes the next press re-anchor on wherever the arm actually is.
+        self._anchor.release()
         if not self.config.gripper_enabled:
             gripper_limit = self.driver.get_joint_limits()[-1]
             pinned = self.config.gripper_fixed_position_m
@@ -218,6 +247,7 @@ class WXAICartesian(Robot):
             self.driver.cleanup()
             self._is_connected = False
             self._last_cartesian = None
+            self._anchor.release()
             for camera in self.cameras.values():
                 if camera.is_connected:
                     camera.disconnect()
@@ -251,14 +281,13 @@ class WXAICartesian(Robot):
         if missing:
             raise ValueError(f"action is missing {sorted(missing)}")
 
-        # Base frame, absolute -- see the FRAMES note at the top of this module.
-        translation = [float(action[k]) for k in _EE_KEYS[:3]]
-        if self.config.control_dofs == 6:
-            rotation = [float(action[k]) for k in _EE_KEYS[3:]]
-        else:
-            # 3-DOF: orientation is pinned to the home pose's orientation.
-            rotation = list(self._home_pose[3:])
-        goal = np.array([*translation, *rotation], dtype=float)
+        current = self._current_cartesian()
+        goal = self._resolve_goal(action, current)
+        if goal is None:
+            # Delta mode, not engaged. Commanding nothing is deliberate:
+            # re-sending a position target every idle tick fights the arm
+            # against its own holding error.
+            return dict(action)
 
         # Before anything reaches the driver. Clamping is NOT a NaN guard:
         # min(max(nan, lo), hi) propagates NaN straight through.
@@ -269,7 +298,6 @@ class WXAICartesian(Robot):
         # Bounds were resolved to absolute base-frame values at connect().
         goal = clamp_workspace(goal, self._box_lo, self._box_hi)
 
-        current = self._current_cartesian()
         # Timing comes from the FINAL goal: computing it from the unclamped
         # target would ask for a shorter move than planned and overspeed its tail.
         seconds = goal_time_for(
@@ -289,13 +317,63 @@ class WXAICartesian(Robot):
         if self.config.gripper_enabled:
             self.driver.set_gripper_position(float(action[_GRIPPER_KEY]))
 
-        # Post-clamp values, so the dataset records what the arm was actually
-        # told rather than what the teleoperator asked for.
+        # Post-clamp values -- what the arm was actually told, rather than what
+        # the caller asked for.
+        #
+        # NOTE this return value goes NOWHERE under lerobot-record: record_loop
+        # assigns `action_values` from the teleop processor's output and
+        # discards `_sent_action`, so any clamping done here is invisible to
+        # the dataset. Upstream has a TODO acknowledging it. If clamping needs
+        # to be visible in recorded data, it has to happen in the
+        # teleop_action_processor, whose output is both recorded and executed.
+        if self.config.action_space == "delta":
+            # A post-clamp *absolute* goal has no representation in a delta
+            # feature space without inverting it against the anchor origin,
+            # which would be work done purely for a value nothing reads.
+            return dict(action)
         features = self.action_features
         sent = {k: float(v) for k, v in zip(_EE_KEYS, goal) if k in features}
         if self.config.gripper_enabled:
             sent[_GRIPPER_KEY] = float(action[_GRIPPER_KEY])
         return sent
+
+    def _resolve_goal(self, action: dict[str, Any], current: np.ndarray) -> np.ndarray | None:
+        """Action -> absolute base-frame goal, or None if nothing should be sent.
+
+        The one place the two action spaces differ. Everything after this point
+        -- finiteness, clamping, pacing, the driver call -- sees an absolute
+        pose either way.
+        """
+        if self.config.action_space == "delta":
+            names = _DELTA_KEYS
+            engaged = bool(action[_SYNC_KEY])
+        else:
+            names = _EE_KEYS
+            engaged = True
+
+        translation = [float(action[k]) for k in names[:3]]
+        if self.config.control_dofs == 6:
+            rotation = [float(action[k]) for k in names[3:]]
+        elif self.config.action_space == "delta":
+            # 3-DOF delta: no rotation requested, so the identity rotation
+            # vector. Pinning happens below, after composition.
+            rotation = [0.0, 0.0, 0.0]
+        else:
+            # 3-DOF absolute: orientation is pinned to the home pose's.
+            rotation = list(self._home_pose[3:])
+        vec = np.array([*translation, *rotation], dtype=float)
+
+        if self.config.action_space == "absolute":
+            return vec
+
+        ensure_finite("action", vec)
+        goal = self._anchor.resolve(delta=vec, sync=engaged, current=current)
+        if goal is not None and self.config.control_dofs == 3:
+            # Re-pin after composing: the anchor's origin carries whatever
+            # orientation the arm happened to hold at the press, which for a
+            # 3-DOF episode must stay home's for the whole episode.
+            goal[3:] = self._home_pose[3:]
+        return goal
 
     # ------------------------------------------------------------------
     # Internals
