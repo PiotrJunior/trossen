@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_wxai_cartesian"
+version = "0.1.0"
+description = "LeRobot robot plugin: WidowX AI driven in Cartesian space"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "lerobot[core-scripts]>=0.6.0",
+    "trossen_arm>=1.9.0",
+    "numpy>=1.26",
+]
+
+# The distribution name must equal the module name and start with
+# "lerobot_robot_" -- LeRobot discovers plugins by iterating installed
+# distributions and calling importlib.import_module(dist.metadata["Name"]).
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lerobot_robot_wxai_cartesian"]
