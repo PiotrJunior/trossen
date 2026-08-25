@@ -241,8 +241,19 @@ processors pass frames straight through, the robot re-anchors in
 `ReanchorStep` converts deltas to absolute before the frame is recorded *and*
 before it reaches the robot. Dataset records absolute targets.
 
-The key names are disjoint, so a mismatched pairing raises on the first frame
-rather than reading motion as coordinates.
+**The teleoperator does not know which mode it is in, and does not need to.**
+It emits deltas either way. `robot.action_space` is the single switch, and it
+governs both what the robot consumes and the dataset schema.
+
+That is more load-bearing than it looks, because `teleop.action_features` is
+**never read** by `lerobot-record` or `lerobot-teleoperate` -- both derive
+everything from `robot.action_features`. The teleoperator's declared features
+are documentation. The enforced contract is the missing-keys check in the
+robot's `send_action`.
+
+Which is why the key names are disjoint: that check is the only thing standing
+between a mismatched pairing and motion silently read as coordinates. It raises
+on the first frame in both directions.
 
 ## 9. `processor.py`
 
@@ -264,7 +275,22 @@ Responsibilities, in order:
 3. compose origin ∘ delta → absolute target (`EngagementAnchor`, imported from
    the robot package — same arithmetic, one implementation)
 4. **clamp to the workspace box here**
-5. `transform_features`: drop `sync`, rename `delta.*` → `ee.*`
+5. `transform_features`: **identity** -- see below
+
+`transform_features` returning features unchanged is not an oversight. The
+dataset schema is seeded from the ROBOT, not the teleoperator:
+
+```python
+initial_features=create_initial_features(
+    action=robot.action_features
+),  # TODO(steven, pepijn): in future this should be come from teleop or policy
+```
+
+So in Mode B the initial features are already `ee.*` -- renaming `delta.*` to
+`ee.*` would transform keys that were never present. `build_dataset_frame`
+iterates the schema and pulls from the values, so the extra `sync` key this
+step passes through is simply ignored; the requirement runs one way only, that
+the schema be a subset of what the step outputs.
 
 Step 4 is not optional. `robot_action_processor`'s output is not recorded and
 `send_action`'s return value is discarded, so clamping anywhere else records
