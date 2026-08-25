@@ -61,7 +61,7 @@ from typing import Any
 import numpy as np
 import trossen_arm
 from lerobot.cameras.utils import make_cameras_from_configs
-from lerobot.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 from lerobot.robots.robot import Robot
 
 from .anchoring import EngagementAnchor
