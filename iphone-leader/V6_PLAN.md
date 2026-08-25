@@ -41,10 +41,10 @@ the work.
 - **Sync, Free Drive, Tool, episode buttons** — unchanged.
 - **Connection status, reconnect, Bonjour discovery** — unchanged.
 
-The one visible difference: the on-screen "sent pose" debug row currently shows
-the command the phone computed. After v6 the phone has no command to show.
-Either display the raw phone pose instead, or drop the row. Worth deciding
-deliberately rather than letting it become meaningless.
+The one visible difference: the on-screen "sent pose" debug row used to show
+the command the phone computed. It now shows the raw camera pose, there being
+no command any more -- still the most useful thing in that row, since it goes
+dead the moment tracking does.
 
 ## 3. What each file gets
 
@@ -185,10 +185,35 @@ proven.
    32-bit where the host uses 64-bit, so the port is the more precise of the
    two. Any sign or axis error would miss by orders of magnitude, not 2e-5.
 
-3. **Change the wire format** on both sides together.
-4. **Delete the Swift math** last.
+3. ~~**Change the wire format** on both sides together.~~ **Done.** 16 wire
+   elements -> 27: raw camera pose, calibration rotation, a validity flag, and
+   the six live gains. Host half on the teleoperator branch, app half here.
 
-### A sequencing consequence of one-branch-per-package
+4. ~~**Delete the Swift math.**~~ **Done**, with one adjustment. The pipeline
+   moved to `tools/golden/reference.swift` rather than being deleted outright:
+   the app no longer ships it, but it still compiles, so the fixture pinning
+   the Python port stays regenerable. A frozen table of numbers nobody can
+   reproduce is a much weaker check than one anybody can. Verified that the
+   fixture regenerates byte-identical after the move.
+
+### What is left
+
+Hardware. Nothing in v6 has driven the arm. The app builds and the host tests
+pass, which between them prove the pieces are self-consistent, not that the
+arm moves the way a hand does.
+
+The single most valuable first check is a sign test: engage Sync, push the
+phone along each axis in turn, and confirm the arm goes the same way. The port
+is verified against 431 reference cases, so a whole-axis error is unlikely --
+but that check costs a minute and rules out the class of error that matters
+most.
+
+### A sequencing consequence of one-branch-per-package *(resolved)*
+
+Resolved by moving the host Python out of `iphone-leader/` and into the
+teleoperator package, where it always belonged. `iphone-leader/` is the iOS app
+now, and nothing else. The note below is kept because the reasoning is what
+led to that move.
 
 Steps 3 and 4 straddle two packages. The phone and `iphone_leader_server.py`
 live here; the ported math lives in the teleoperator package on its own branch.
