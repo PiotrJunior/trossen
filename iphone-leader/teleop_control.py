@@ -148,10 +148,15 @@ def cartesian_target(
 
     Re-baselining onto the arm's *actual* pose at each press -- rather than a
     fixed startup reference -- is what stops it jumping when something moved
-    it in the meantime (by hand in Free Drive, or by an external policy). The
-    phone's own absolute bookkeeping cancels out in `inv(leader_origin) @
-    ...`, so only its delta since the press matters, and a stale idea of
-    where the arm "should" be can't drag it anywhere.
+    it in the meantime (by hand in Free Drive, or by an external policy). A
+    stale idea of where the arm "should" be can't drag it anywhere.
+
+    `leader_origin` is the phone's first frame of the engagement, so
+    `inv(leader_origin) @ ...` measures from the press regardless of what the
+    phone's own numbers are anchored to. As of motion protocol v5 the phone
+    already sends motion since the press, making this division a near-no-op --
+    it is kept because it also absorbs the frame of latency between the press
+    and the first frame that carries it.
     """
     delta = np.linalg.inv(leader_origin) @ leader_pose_to_matrix(state)
     target = sync_origin @ delta
@@ -161,9 +166,10 @@ def cartesian_target(
 def robot_relative_pose(
     home: np.ndarray, current_cartesian: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Arm's actual current pose, relative to `home` -- the inverse of what
-    `cartesian_target` composes, so it's directly comparable to the phone's
-    own sent-pose debug display (same frame, same reference)."""
+    """Arm's actual current pose, relative to `home`, for the phone's status
+    display. Note this is anchored to startup home, whereas the phone's
+    sent-pose row is anchored to the current Sync press, so the two rows are
+    not expected to agree."""
     relative = np.linalg.inv(home) @ cartesian_to_matrix(current_cartesian)
     return relative[:3, 3], matrix_to_quat(relative[:3, :3])
 
@@ -270,10 +276,9 @@ def main() -> None:
                     else RobotMode.idle
                 )
 
-                # Sent every tick regardless of Sync/state -- this is also
-                # the connection watchdog's heartbeat now (see
-                # IPhoneLeaderServer.send_robot_state), so it can't be
-                # skipped just because there's nothing to teleop this frame.
+                # Sent every tick regardless of Sync/state so the phone's
+                # status display stays current. Optional -- the phone runs
+                # fine without it (see IPhoneLeaderServer.send_robot_state).
                 try:
                     current_cartesian = np.array(driver.get_cartesian_positions())
                     position, orientation = robot_relative_pose(home, current_cartesian)
@@ -291,6 +296,13 @@ def main() -> None:
                     continue
 
                 if state is None:
+                    # No fresh frame: the phone is gone, or its frames stopped
+                    # arriving while the socket still looks up. Drop the
+                    # engagement for the same reason a driver fault does --
+                    # resuming must re-anchor on where the arm actually is, not
+                    # command it toward a target derived from a sync_origin /
+                    # leader_origin pair captured before the gap.
+                    syncing = False
                     time.sleep(LOOP_PERIOD_S)
                     continue
 

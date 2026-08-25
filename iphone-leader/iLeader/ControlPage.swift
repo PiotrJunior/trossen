@@ -17,7 +17,8 @@ private var wsBonjourName: String {
 }
 /// The currently configured way to find the server, or nil if nothing has
 /// been set up yet (neither a manual host nor a discovered Bonjour service).
-private var wsTarget: ServerTarget? {
+/// Not private: ARStreamManager.swift reads it too.
+var wsTarget: ServerTarget? {
     switch wsTargetKind {
     case "bonjour":
         return wsBonjourName.isEmpty ? nil : .bonjour(name: wsBonjourName)
@@ -49,7 +50,10 @@ private func sentPoseDebugText(_ pose: Pose?) -> String {
 }
 
 /// Formats the robot's actual reported state, for the on-screen debug row.
-private func robotStateDebugText(_ state: RobotState?) -> String {
+private func robotStateDebugText(_ state: RobotState?, mismatch: Int?) -> String {
+    if let mismatch {
+        return "robot: protocol v\(mismatch) not supported by this build"
+    }
     guard let state else { return "robot: — (no data)" }
     let p = state.pose
     return String(
@@ -57,6 +61,14 @@ private func robotStateDebugText(_ state: RobotState?) -> String {
         state.mode.label, p.tx, p.ty, p.tz, state.gripperPosition
     )
 }
+
+/// Resting value of the Tool slider, in slider units (0 = closed, 1 = open).
+/// Single source of truth: the UI's initial value, the manager's initial
+/// value, the backgrounding reset and the wire value in `sendZeroState` must
+/// all agree, or backgrounding leaves the slider and the wire disagreeing and
+/// the gripper moves on resume with no user input.
+// Not private: ARStreamManager.swift reads it too.
+nonisolated let toolDefault: Float = 0.2
 
 /// Meters; must match GRIPPER_CLOSED_M / GRIPPER_OPEN_M in teleop_control.py,
 /// which is what actually reports RobotState.gripperPosition.
@@ -95,7 +107,7 @@ struct ControlPage: View {
     @Environment(\.scenePhase) var scenePhase
     @StateObject private var manager = ARStreamManager()
     @State private var buttonSync = false
-    @State private var toolValue: Float = 0.2
+    @State private var toolValue: Float = toolDefault
     private enum RecordingState {
         case idle, recording, succeeding, failing, discarding
 
@@ -171,7 +183,8 @@ struct ControlPage: View {
 
             // Row 1d: Debug - robot's actual reported position and status
             HStack {
-                Text(robotStateDebugText(manager.lastRobotState))
+                Text(robotStateDebugText(manager.lastRobotState,
+                                         mismatch: manager.robotStateProtocolMismatch))
                     .font(.caption2.monospaced())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -294,7 +307,7 @@ struct ControlPage: View {
         .onChange(of: scenePhase) {
             if scenePhase == .background || scenePhase == .inactive {
                 buttonSync = false
-                toolValue = 0.5
+                toolValue = toolDefault
                 recordingState = .idle
                 syncHapticTimer?.invalidate()
                 syncHapticTimer = nil
@@ -637,417 +650,5 @@ private struct ToolSlider: View {
                     }
             )
         }
-    }
-}
-
-// MARK: - AR Stream Manager
-
-final class ARStreamManager: NSObject, ObservableObject, ARSessionDelegate {
-    @Published var arFps: Double = 0
-    @Published var sendFps: Double = 0
-    @Published var clientConnected = false
-    /// Pose most recently sent over the wire, in the same coordinate frame
-    /// and units as `WebSocketMotionClient.send`. nil whenever Sync isn't
-    /// engaged (nothing meaningful is being sent).
-    @Published var lastSentPose: Pose? = nil
-    /// Robot's actual reported state, decoded from the server's robot-state
-    /// messages. nil until the first one arrives after connecting.
-    @Published var lastRobotState: RobotState? = nil
-    @Published var trackingState: ARCamera.TrackingState = .notAvailable
-    @Published var robotHomeCalib: simd_float4x4? = nil
-    @Published var leaderHomeCalib: simd_float4x4? = nil
-    /// Last commanded offset from `robotHomeCalib`. Updated continuously
-    /// while Sync is engaged; holds its last value while Sync is released
-    /// (rather than resetting), so re-engaging Sync continues from wherever
-    /// the robot was actually left instead of snapping back toward
-    /// robotHomeCalib on the first frame of the new engagement.
-    private var accumulatedRobotOffset: simd_float4x4 = matrix_identity_float4x4
-    /// `accumulatedRobotOffset`, frozen for the duration of the current Sync
-    /// engagement. This -- not `accumulatedRobotOffset` directly -- is what
-    /// each frame composes onto. Without freezing it, each frame would
-    /// compose onto the *previous frame's* already-composed result even
-    /// though both frames measure the same still-growing delta since
-    /// `leaderHomeCalib`, compounding it every frame instead of applying it
-    /// once, causing runaway drift over the course of a single hold.
-    private var engagementBaseOffset: simd_float4x4 = matrix_identity_float4x4
-
-    /// Sets the robot-home anchor and resets accumulated state, since an
-    /// offset measured from the old anchor has no meaning against a new one.
-    func setRobotHome(_ transform: simd_float4x4) {
-        robotHomeCalib = transform
-        accumulatedRobotOffset = matrix_identity_float4x4
-        engagementBaseOffset = matrix_identity_float4x4
-    }
-
-    /// Call when Sync is pressed: freezes the leader reference pose and
-    /// snapshots the base this engagement's motion will be composed onto.
-    func beginSyncEngagement() {
-        leaderHomeCalib = currentTransform
-        engagementBaseOffset = accumulatedRobotOffset
-    }
-    @Published var translationUnified: Bool = {
-        if UserDefaults.standard.object(forKey: "translationUnified") == nil { return true }
-        return UserDefaults.standard.bool(forKey: "translationUnified")
-    }() {
-        didSet { UserDefaults.standard.set(translationUnified, forKey: "translationUnified") }
-    }
-    @Published var translationScale: Float = {
-        let v = UserDefaults.standard.float(forKey: "translationScale"); return v > 0 ? v : 1.0
-    }() {
-        didSet { UserDefaults.standard.set(translationScale, forKey: "translationScale") }
-    }
-    @Published var translationScaleX: Float = {
-        let v = UserDefaults.standard.float(forKey: "translationScaleX"); return v > 0 ? v : 1.0
-    }() {
-        didSet { UserDefaults.standard.set(translationScaleX, forKey: "translationScaleX") }
-    }
-    @Published var translationScaleY: Float = {
-        let v = UserDefaults.standard.float(forKey: "translationScaleY"); return v > 0 ? v : 1.0
-    }() {
-        didSet { UserDefaults.standard.set(translationScaleY, forKey: "translationScaleY") }
-    }
-    @Published var translationScaleZ: Float = {
-        let v = UserDefaults.standard.float(forKey: "translationScaleZ"); return v > 0 ? v : 1.0
-    }() {
-        didSet { UserDefaults.standard.set(translationScaleZ, forKey: "translationScaleZ") }
-    }
-    @Published var rotationUnified: Bool = {
-        if UserDefaults.standard.object(forKey: "rotationUnified") == nil { return true }
-        return UserDefaults.standard.bool(forKey: "rotationUnified")
-    }() {
-        didSet { UserDefaults.standard.set(rotationUnified, forKey: "rotationUnified") }
-    }
-    @Published var rotationScale: Float = {
-        let v = UserDefaults.standard.float(forKey: "rotationScale"); return v > 0 ? v : 0.8
-    }() {
-        didSet { UserDefaults.standard.set(rotationScale, forKey: "rotationScale") }
-    }
-    @Published var rotationScaleX: Float = {
-        let v = UserDefaults.standard.float(forKey: "rotationScaleX"); return v > 0 ? v : 0.8
-    }() {
-        didSet { UserDefaults.standard.set(rotationScaleX, forKey: "rotationScaleX") }
-    }
-    @Published var rotationScaleY: Float = {
-        let v = UserDefaults.standard.float(forKey: "rotationScaleY"); return v > 0 ? v : 0.8
-    }() {
-        didSet { UserDefaults.standard.set(rotationScaleY, forKey: "rotationScaleY") }
-    }
-    @Published var rotationScaleZ: Float = {
-        let v = UserDefaults.standard.float(forKey: "rotationScaleZ"); return v > 0 ? v : 0.8
-    }() {
-        didSet { UserDefaults.standard.set(rotationScaleZ, forKey: "rotationScaleZ") }
-    }
-
-    var buttonSync = false
-    var toolValue: Float = 0.5
-    var buttonRecording = false
-    var buttonDiscard = false
-    /// Gravity-compensation ("Free Drive") toggle. Continuous, not momentary
-    /// -- sent every frame reflecting the current on/off state, unlike the
-    /// discard/success/fail flags below.
-    var buttonFreeDrive = false
-    var buttonSuccess = false
-    var buttonFail = false
-    /// Fired once the discard/success/fail flag has actually been sent for
-    /// one frame and cleared, so the UI can drop out of its transitional state.
-    var onRecordingEnded: (() -> Void)?
-    var currentTransform: simd_float4x4 = matrix_identity_float4x4
-    var serverStreamingEnabled = false
-
-    private let session = ARSession()
-    private var wsClient: WebSocketMotionClient!
-    private var frameCount = 0
-    private var lastFPSTime: TimeInterval = CACurrentMediaTime()
-    private var trackingAlertSoundID: SystemSoundID = 0
-
-    // ARKit-source frame-timing diagnostics. Touched only in didUpdate, which
-    // ARKit calls serially. Window is flushed every ~2 s and on sync toggle.
-    private var lastFrameTime: TimeInterval = 0
-    private var arPeriodDeltasMs: [Double] = []
-    private var arGapCount = 0
-    private var arMaxGapMs: Double = 0
-    private var arWindowStart: TimeInterval = 0   // 0 = unset
-    private var arWindowSyncOn = false            // sync state of the current window
-    private static let expectedFrameMs = 1000.0 / 60.0
-    private static let gapThresholdRatio = 1.5
-    private static let summaryIntervalS = 2.0
-
-    override init() {
-        super.init()
-        wsClient = WebSocketMotionClient(target: wsTarget) { [weak self] connected in
-            DispatchQueue.main.async {
-                self?.clientConnected = connected
-            }
-        }
-        wsClient.onStreamingCommand = { [weak self] enabled in
-            DispatchQueue.main.async {
-                self?.serverStreamingEnabled = enabled
-            }
-        }
-        wsClient.onFPSUpdate = { [weak self] fps in
-            DispatchQueue.main.async { self?.sendFps = fps }
-        }
-        wsClient.onRobotStateUpdate = { [weak self] state in
-            DispatchQueue.main.async { self?.lastRobotState = state }
-        }
-        wsClient.start()
-        session.delegate = self
-        if let url = Bundle.main.url(forResource: "short_double_low", withExtension: "m4a") {
-            AudioServicesCreateSystemSoundID(url as CFURL, &trackingAlertSoundID)
-        }
-    }
-
-    deinit {
-        if trackingAlertSoundID != 0 {
-            AudioServicesDisposeSystemSoundID(trackingAlertSoundID)
-        }
-    }
-
-    func stopClient() {
-        wsClient.sendDiagnostics("app left foreground — stopping stream", level: .warn)
-        wsClient.stop()
-    }
-
-    func restartClient(target: ServerTarget) {
-        wsClient.restart(target: target)
-    }
-
-    func startARSession() {
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-        config.planeDetection = []
-        session.run(config)
-    }
-
-    func pauseARSession() {
-        session.pause()
-    }
-
-    func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        let newState = camera.trackingState
-        let wasNormal: Bool
-        if case .normal = trackingState { wasNormal = true } else { wasNormal = false }
-        let isNormal: Bool
-        if case .normal = newState { isNormal = true } else { isNormal = false }
-
-        DispatchQueue.main.async { self.trackingState = newState }
-        wsClient.sendDiagnostics(trackingStatusLabel(newState).text)
-
-        if wasNormal && !isNormal {
-            if trackingAlertSoundID != 0 {
-                AudioServicesPlaySystemSound(trackingAlertSoundID)
-            }
-            // Double buzz: the second fires when the first completes.
-            AudioServicesPlaySystemSoundWithCompletion(kSystemSoundID_Vibrate) {
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-            }
-        }
-    }
-
-    func sessionWasInterrupted(_ session: ARSession) {
-        wsClient.sendDiagnostics("ARKit session interrupted", level: .warn)
-    }
-
-    func sessionInterruptionEnded(_ session: ARSession) {
-        wsClient.sendDiagnostics("ARKit session interruption ended")
-    }
-
-    func session(_ session: ARSession, didFailWithError error: Error) {
-        wsClient.sendDiagnostics("ARKit session failed: \(error.localizedDescription)", level: .error)
-    }
-
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        let now = CACurrentMediaTime()
-        currentTransform = frame.camera.transform
-        frameCount += 1
-        if now - lastFPSTime >= 2.0 {
-            let currentFPS = Double(frameCount) / (now - lastFPSTime)
-            DispatchQueue.main.async { self.arFps = currentFPS }
-            frameCount = 0
-            lastFPSTime = now
-        }
-
-        // ARKit-source period diagnostics (independent of the arFps window).
-        let syncOn = buttonSync
-        // Flush on a sync-state switch so syncing vs. not-syncing periods are separate.
-        if arWindowStart > 0 && syncOn != arWindowSyncOn && !arPeriodDeltasMs.isEmpty {
-            flushArPeriodSummary(windowS: now - arWindowStart)
-            arWindowStart = now
-        }
-        arWindowSyncOn = syncOn
-
-        if lastFrameTime > 0 {
-            let deltaMs = (now - lastFrameTime) * 1000.0
-            arPeriodDeltasMs.append(deltaMs - Self.expectedFrameMs)
-            arMaxGapMs = max(arMaxGapMs, deltaMs)
-            if deltaMs / Self.expectedFrameMs > Self.gapThresholdRatio { arGapCount += 1 }
-        }
-        lastFrameTime = now
-
-        if arWindowStart == 0 { arWindowStart = now }
-        let windowS = now - arWindowStart
-        if windowS >= Self.summaryIntervalS && !arPeriodDeltasMs.isEmpty {
-            flushArPeriodSummary(windowS: windowS)
-            arWindowStart = now
-        }
-
-        // Capture main-actor-isolated state before hopping off
-        let capturedTransform = currentTransform
-        // ARKit capture time of this frame (iOS monotonic boot clock). Forwarded
-        // to ROS so source cadence can be compared against wire-arrival cadence.
-        let capturedFrameTimestamp = frame.timestamp
-        let capturedSync = buttonSync
-        let capturedToolValue = toolValue
-        let capturedRecording = buttonRecording
-        let capturedDiscard = buttonDiscard
-        if capturedDiscard {
-            buttonDiscard = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onRecordingEnded?() }
-        }
-        let capturedFreeDrive = buttonFreeDrive
-        let capturedSuccess = buttonSuccess
-        if capturedSuccess {
-            buttonSuccess = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onRecordingEnded?() }
-        }
-        let capturedFail = buttonFail
-        if capturedFail {
-            buttonFail = false  // momentary: clear after capture
-            DispatchQueue.main.async { self.onRecordingEnded?() }
-        }
-        let capturedRobotHome = robotHomeCalib
-        let capturedLeaderHome = leaderHomeCalib
-        let capturedEngagementBaseOffset = engagementBaseOffset
-        let capturedTranslationUnified = translationUnified
-        let capturedTranslationScale = translationScale
-        let capturedTranslationScaleX = translationScaleX
-        let capturedTranslationScaleY = translationScaleY
-        let capturedTranslationScaleZ = translationScaleZ
-        let capturedRotationUnified = rotationUnified
-        let capturedRotationScale = rotationScale
-        let capturedRotationScaleX = rotationScaleX
-        let capturedRotationScaleY = rotationScaleY
-        let capturedRotationScaleZ = rotationScaleZ
-        let capturedStreamingEnabled = serverStreamingEnabled
-        let client = wsClient!
-
-        Task.detached {
-            guard capturedStreamingEnabled else { return }
-
-            let poseToSendMatrix: simd_float4x4?
-            // Defensive: Free Drive and Sync are mutually exclusive at the UI
-            // level already, but never compute a position target while Free
-            // Drive is on regardless -- the two are different arm control
-            // modes (position vs. external-effort) and must not overlap.
-            if capturedSync, !capturedFreeDrive, let robotHome = capturedRobotHome, let leaderHome = capturedLeaderHome {
-                let dp = capturedTransform.columns.3 - leaderHome.columns.3
-                func rot(_ m: simd_float4x4) -> simd_float3x3 {
-                    simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
-                                  SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
-                                  SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
-                }
-                let dR = rot(capturedTransform) * rot(leaderHome).inverse
-                let R_rh = rot(robotHome)
-                let R_rel = R_rh.inverse * dR * R_rh
-                let p_rel = R_rh.inverse * SIMD3<Float>(dp.x, dp.y, dp.z)
-                // Components are in the robot-home ARKit basis. arkitToROSPose maps
-                // ARKit (+Y, ±X, ±Z) -> output (Z, Y, X), so ROS X ↔ ARKit z,
-                // ROS Y ↔ ARKit x, ROS Z ↔ ARKit y.
-                let sp: SIMD3<Float>
-                if capturedTranslationUnified {
-                    sp = p_rel * capturedTranslationScale
-                } else {
-                    sp = SIMD3<Float>(
-                        p_rel.x * capturedTranslationScaleY,
-                        p_rel.y * capturedTranslationScaleZ,
-                        p_rel.z * capturedTranslationScaleX
-                    )
-                }
-                let q = simd_quatf(R_rel)
-                let omega = q.axis * q.angle
-                let scaledOmega: SIMD3<Float>
-                if capturedRotationUnified {
-                    scaledOmega = omega * capturedRotationScale
-                } else {
-                    scaledOmega = SIMD3<Float>(
-                        omega.x * capturedRotationScaleY,
-                        omega.y * capturedRotationScaleZ,
-                        omega.z * capturedRotationScaleX
-                    )
-                }
-                let mag = simd_length(scaledOmega)
-                let scaledQ: simd_quatf = (mag < 1e-6)
-                    ? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-                    : simd_quatf(angle: mag, axis: scaledOmega / mag)
-                var target = simd_float4x4(scaledQ)
-                target.columns.3 = SIMD4(sp.x, sp.y, sp.z, 1)
-                // Compose onto this engagement's frozen base rather than
-                // using `target` directly, so this is relative to wherever
-                // the robot currently is, not always relative to
-                // robotHomeCalib. The base is frozen (not re-read live) so
-                // a single continuous hold doesn't compound itself.
-                poseToSendMatrix = capturedEngagementBaseOffset * target
-            } else {
-                poseToSendMatrix = nil
-            }
-
-            let sentPose = poseToSendMatrix.map(arkitToROSPose)
-            DispatchQueue.main.async { [weak self] in
-                self?.lastSentPose = sentPose
-                if let poseToSendMatrix {
-                    self?.accumulatedRobotOffset = poseToSendMatrix
-                }
-            }
-
-            client.send(pose: sentPose,
-                        buttonSync: capturedSync, toolValue: capturedToolValue,
-                        buttonRecording: capturedRecording, buttonDiscard: capturedDiscard,
-                        buttonFreeDrive: capturedFreeDrive, buttonSuccess: capturedSuccess,
-                        buttonFail: capturedFail, srcTimestamp: capturedFrameTimestamp)
-        }
-    }
-
-    func sendZeroState() {
-        let client = wsClient!
-        DispatchQueue.main.async { [weak self] in self?.lastSentPose = nil }
-        Task.detached {
-            // No ARFrame here; CACurrentMediaTime() is the same mach monotonic
-            // clock as ARFrame.timestamp, so the source timestamp stays comparable.
-            client.send(pose: nil,
-                        buttonSync: false, toolValue: 0.2,
-                        buttonRecording: false, buttonDiscard: false, buttonFreeDrive: false,
-                        buttonSuccess: false, buttonFail: false,
-                        srcTimestamp: CACurrentMediaTime())
-        }
-    }
-
-    private func flushArPeriodSummary(windowS: Double) {
-        wsClient.sendDiagnostics(
-            Self.formatPeriodSummary(deltas: arPeriodDeltasMs, windowS: windowS,
-                                     gapCount: arGapCount, maxGapMs: arMaxGapMs))
-        arPeriodDeltasMs.removeAll(keepingCapacity: true)
-        arGapCount = 0
-        arMaxGapMs = 0
-    }
-
-    private static func formatPeriodSummary(deltas: [Double], windowS: Double,
-                                            gapCount: Int, maxGapMs: Double) -> String {
-        let sorted = deltas.sorted()
-        let n = sorted.count
-        func pct(_ p: Double) -> Double {
-            var idx = Int((p / 100.0 * Double(n)).rounded(.up))
-            if idx > 0 { idx -= 1 }
-            if idx >= n { idx = n - 1 }
-            return sorted[idx]
-        }
-        var missed = 0
-        for d in deltas {
-            let slots = Int(((d + expectedFrameMs) / expectedFrameMs).rounded())
-            if slots > 1 { missed += slots - 1 }
-        }
-        return String(format:
-            "ARKit period Δ (vs %.1fms) over %.1fs: N=%ld gaps>%.0f%%=%ld longest=%.1fms ~missed=%ld | p50=%.1f p90=%.1f p95=%.1f p99=%.1f ms",
-            expectedFrameMs, windowS, n, gapThresholdRatio * 100, gapCount, maxGapMs,
-            missed, pct(50), pct(90), pct(95), pct(99))
     }
 }
